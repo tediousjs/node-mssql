@@ -2635,10 +2635,12 @@ describe('errors from the server (tedious)', () => {
   // a request on a connection that answers as `connect` says
   const requestTo = (...answer) => new Request(lend(connect(...answer)))
 
-  // runs `method` on `request`, and bulk() with a table of one row
+  // runs `method` on `request`, and bulk() with a table of one row. With 'bulk-create', the
+  // table has `create` set, so the errors come from the `create table` statement
   const run = (method, request) => {
-    if (method !== 'bulk') return request[method](method === 'execute' ? 'sp_test' : 'select 1')
+    if (!method.startsWith('bulk')) return request[method](method === 'execute' ? 'sp_test' : 'select 1')
     const table = new sql.Table('t')
+    table.create = method === 'bulk-create'
     table.columns.add('a', sql.Int, { nullable: true })
     table.rows.add(1)
     return request.bulk(table)
@@ -2653,7 +2655,7 @@ describe('errors from the server (tedious)', () => {
     return true
   }
 
-  for (const method of ['query', 'execute', 'bulk']) {
+  for (const method of ['query', 'execute', 'bulk', 'bulk-create']) {
     it(`should reject with the last of two errors from the server (${method})`, async () => {
       await assert.rejects(run(method, requestTo(['first', 'second'])), isLastOf(['first', 'second']))
     })
