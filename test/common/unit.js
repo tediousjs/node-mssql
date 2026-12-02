@@ -2611,14 +2611,15 @@ describe('errors from the server (tedious)', () => {
     return errors.length > 1 ? new AggregateError(errors) : errors[0]
   }
 
-  // stands in for a tedious connection that answers each request with an error from the server
-  // for each of `messages`, and then calls the request back with `err`
+  // stands in for a tedious connection that answers each request, or bulk load, with an error
+  // from the server for each of `messages`, and then calls it back with `err`
   const connect = (messages, err = reported(messages)) => {
     const connection = Object.assign(new EventEmitter(), { cancel () {} })
-    connection.execSql = connection.execSqlBatch = connection.callProcedure = request => setImmediate(() => {
+    connection.execSql = connection.execSqlBatch = connection.callProcedure = connection.execBulkLoad = request => setImmediate(() => {
       for (const message of messages) connection.emit('errorMessage', serverError(message))
       request.callback(err, 0)
     })
+    connection.newBulkLoad = (table, options, callback) => ({ callback, addColumn () {} })
     return connection
   }
 
@@ -2634,8 +2635,16 @@ describe('errors from the server (tedious)', () => {
   // a request on a connection that answers as `connect` says
   const requestTo = (...answer) => new Request(lend(connect(...answer)))
 
-  // runs `method` on `request`
-  const run = (method, request) => request[method](method === 'execute' ? 'sp_test' : 'select 1')
+  // runs `method` on `request`, and bulk() with a table of one row. With 'bulk-create', the
+  // table has `create` set, so the errors come from the `create table` statement
+  const run = (method, request) => {
+    if (!method.startsWith('bulk')) return request[method](method === 'execute' ? 'sp_test' : 'select 1')
+    const table = new sql.Table('t')
+    table.create = method === 'bulk-create'
+    table.columns.add('a', sql.Int, { nullable: true })
+    table.rows.add(1)
+    return request.bulk(table)
+  }
 
   // the error should be the last error from the server, after the ones before it, each once
   const isLastOf = messages => err => {
@@ -2646,7 +2655,7 @@ describe('errors from the server (tedious)', () => {
     return true
   }
 
-  for (const method of ['query', 'execute']) {
+  for (const method of ['query', 'execute', 'bulk', 'bulk-create']) {
     it(`should reject with the last of two errors from the server (${method})`, async () => {
       await assert.rejects(run(method, requestTo(['first', 'second'])), isLastOf(['first', 'second']))
     })

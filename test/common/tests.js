@@ -1686,6 +1686,22 @@ module.exports = (sql, driver) => {
       })
     },
 
+    'bulk load into a table that does not exist' (name, done) {
+      // the server sends more than one error for this, which tedious 15+ calls the bulk load
+      // back with as one AggregateError
+      const t = new sql.Table(name)
+      t.create = false
+      t.columns.add('a', sql.Int, { nullable: true })
+      t.rows.add(1)
+
+      assert.rejects(new TestRequest().bulk(t), err => {
+        assert.ok(err instanceof sql.RequestError, `the bulk load should fail with a RequestError, got ${err}`)
+        assert.strictEqual(err.message, `Invalid object name '${name}'.`, 'the error should be the one from the server')
+        assert.strictEqual(err.number, 208, 'the error should be the one from the server')
+        return true
+      }).then(() => done(), done)
+    },
+
     'bulk load with varchar-max field' (name, done) {
       const t = new sql.Table(name)
       t.create = true
