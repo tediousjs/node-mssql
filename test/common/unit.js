@@ -3395,9 +3395,14 @@ describe('msnodesqlv8 query events', () => {
   const RequestError = require('../../lib/error/request-error')
 
   // msnodesqlv8 is a native module that only the Windows CI jobs install. The request only
-  // reaches into it for TVPs, so a bare object stands in for it, and each test plays the
-  // events a version of it emits on the query it is given.
+  // reaches into it for TVPs and for the type of a null binary value, so a stand-in gives that
+  // type as msnodesqlv8 does, and each test plays the events a version of it emits on the query
+  // it is given.
   const STUB = 'msnodesqlv8-stub'
+  const SQL_VARBINARY = -3
+  const driver = {
+    VarBinary: value => ({ sql_type: SQL_VARBINARY, value, precision: 0, scale: 0 })
+  }
   // the version of msnodesqlv8 the request is told it runs on
   const STUB_PACKAGE = 'msnodesqlv8-stub-package'
   const driverPackage = { version: '5.6.0' }
@@ -3412,7 +3417,7 @@ describe('msnodesqlv8 query events', () => {
       if (request === 'msnodesqlv8/package.json') return STUB_PACKAGE
       return resolveFilename.call(this, request, ...rest)
     }
-    require.cache[STUB] = { id: STUB, filename: STUB, loaded: true, exports: {} }
+    require.cache[STUB] = { id: STUB, filename: STUB, loaded: true, exports: driver }
     require.cache[STUB_PACKAGE] = { id: STUB_PACKAGE, filename: STUB_PACKAGE, loaded: true, exports: driverPackage }
     Request = require(REQUEST)
   })
@@ -4037,6 +4042,44 @@ describe('msnodesqlv8 query events', () => {
       const { recordset } = await request.query('select v from t')
       assert.deepStrictEqual(given, [5], 'the handler should be given the number, as tedious gives it')
       assert.deepStrictEqual(recordset[0].v, { variant: 5 }, 'the value should be the one the handler returns')
+    })
+  })
+
+  describe('binary parameters', () => {
+    // the request, and the values it hands msnodesqlv8 to bind
+    const bind = play => {
+      const { request, connection } = setup(play)
+      const values = []
+      const queryRaw = connection.queryRaw
+      connection.queryRaw = function (options, params) {
+        values.push(...params)
+        return queryRaw.call(this, options, params)
+      }
+      return { request, values }
+    }
+
+    // msnodesqlv8 binds a bare null as a char, which the server does not convert to a binary
+    // type. msnodesqlv8 < 6.3 sent an empty buffer as NULL, so the request used to send one for
+    // NULL; msnodesqlv8 >= 6.3 sends it as an empty value, which a binary(n) pads with zeros
+    it('should bind a null binary, varbinary or image value as a varbinary null', async () => {
+      const sample = Buffer.from([0x00, 0x01, 0xe2, 0x40])
+      const { request, values } = bind(notify => {
+        result('___return___', 0)(notify)
+        notify.emit('done')
+      })
+      request.input('in', sql.Binary, sample)
+      request.input('in2', sql.Binary, null)
+      request.input('in4', sql.VarBinary, null)
+      request.input('in6', sql.Image, undefined)
+      await request.execute('p')
+      assert.deepStrictEqual(values, [sample, driver.VarBinary(null), driver.VarBinary(null), driver.VarBinary(null)], 'each null should be bound as a varbinary null')
+    })
+
+    it('should bind an empty buffer as an empty buffer', async () => {
+      const { request, values } = bind(notify => notify.emit('done'))
+      request.input('b', sql.VarBinary, Buffer.alloc(0))
+      await request.query('select @b as b')
+      assert.deepStrictEqual(values, [Buffer.alloc(0)], 'an empty buffer should be bound as one')
     })
   })
 
