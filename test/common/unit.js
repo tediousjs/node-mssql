@@ -765,6 +765,53 @@ const UNREADABLE_THROWS = [
   })]
 ]
 
+describe('batch output parameters (tedious)', () => {
+  const { EventEmitter } = require('node:events')
+  const tds = require('tedious')
+  const Request = require('../../lib/tedious/request')
+
+  const batchRequest = () => {
+    const connection = new EventEmitter()
+    connection.execSqlBatch = req => {
+      const send = (names, values, more) => {
+        const columns = names.map(colName => ({ colName, type: tds.TYPES.Int, dataLength: 4, flags: 0 }))
+        req.emit('columnMetadata', columns)
+        req.emit('row', columns.map((metadata, i) => ({ metadata, value: values[i] })))
+        req.emit('done', 1, more)
+      }
+      send(['n', 'n'], [2, 3], true)
+      send(['___return___', 'total', 'other'], [1, 5, null], false)
+      req.callback(undefined, 0)
+    }
+    const pool = new BasePool({})
+    pool._connected = true
+    pool._acquire = () => Promise.resolve(connection)
+    pool.release = () => pool
+    const request = new Request(pool)
+    request.arrayRowMode = true
+    return request.output('total', sql.Int).output('other', sql.Int)
+  }
+
+  it('keeps output parameters keyed by name in array row mode', async () => {
+    const result = await batchRequest().batch('select 2 as n, 3 as n; set @total = 5')
+    assert.deepStrictEqual(result.recordsets, [[[2, 3]]])
+    assert.deepStrictEqual(result.output, { total: 5, other: null })
+  })
+
+  it('does not stream the output parameter recordset in array row mode', async () => {
+    const request = batchRequest()
+    request.stream = true
+    const rows = []
+    const recordsets = []
+    request.on('recordset', columns => recordsets.push(columns.map(column => column.name)))
+    request.on('row', row => rows.push(row))
+    const result = await request.batch('select 2 as n, 3 as n; set @total = 5')
+    assert.deepStrictEqual(rows, [[2, 3]])
+    assert.deepStrictEqual(recordsets, [['n', 'n']])
+    assert.deepStrictEqual(result.output, { total: 5, other: null })
+  })
+})
+
 describe('a value handler that throws (tedious)', () => {
   const { EventEmitter } = require('node:events')
   const tds = require('tedious')
