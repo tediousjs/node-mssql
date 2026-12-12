@@ -780,6 +780,8 @@ describe('batch output parameters (tedious)', () => {
         req.emit('done', 1, more)
       }
       send(['n', 'n'], [2, 3], true)
+      send(['___return___', 'n'], [2, 3], true)
+      send(['___return___', 'other', 'total'], [1, 8, 9], true)
       send(['___return___', 'total', 'other'], [1, 5, null], false)
       req.callback(undefined, 0)
     }
@@ -792,9 +794,11 @@ describe('batch output parameters (tedious)', () => {
     return request.output('total', sql.Int).output('other', sql.Int)
   }
 
+  const command = 'select 2 as n, 3 as n; select 2 as [___return___], 3 as n; select 1 as [___return___], 8 as other, 9 as total; set @total = 5'
+
   it('keeps output parameters keyed by name in array row mode', async () => {
-    const result = await batchRequest().batch('select 2 as n, 3 as n; set @total = 5')
-    assert.deepStrictEqual(result.recordsets, [[[2, 3]]])
+    const result = await batchRequest().batch(command)
+    assert.deepStrictEqual(result.recordsets, [[[2, 3]], [[2, 3]], [[1, 8, 9]]])
     assert.deepStrictEqual(result.output, { total: 5, other: null })
   })
 
@@ -805,9 +809,9 @@ describe('batch output parameters (tedious)', () => {
     const recordsets = []
     request.on('recordset', columns => recordsets.push(columns.map(column => column.name)))
     request.on('row', row => rows.push(row))
-    const result = await request.batch('select 2 as n, 3 as n; set @total = 5')
-    assert.deepStrictEqual(rows, [[2, 3]])
-    assert.deepStrictEqual(recordsets, [['n', 'n']])
+    const result = await request.batch(command)
+    assert.deepStrictEqual(rows, [[2, 3], [2, 3], [1, 8, 9]])
+    assert.deepStrictEqual(recordsets, [['n', 'n'], ['___return___', 'n'], ['___return___', 'other', 'total']])
     assert.deepStrictEqual(result.output, { total: 5, other: null })
   })
 })
