@@ -139,7 +139,7 @@ jobs:
       - name: Run unit tests
         run: npm run test-unit
       - name: Setup SQL Server
-        uses: tediousjs/setup-sqlserver@7c25a8671da25af85f82c3001dce951816e3d0c3 # v4.1.1
+        uses: tediousjs/setup-sqlserver@659e88bcc7b889d92b261372bc94e1cfae538a0f # v4.1.5
         with:
           sqlserver-version: ${{ matrix.sqlserver }}
           sa-password: ${{ env.MSSQL_PASSWORD }}
