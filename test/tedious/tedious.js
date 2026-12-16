@@ -315,6 +315,7 @@ describe('tedious', () => {
     it('datetimeoffset as parameter', done => TIMES['datetimeoffset as parameter'](true, done))
     it('smalldatetime', done => TIMES.smalldatetime(true, done))
     it('smalldatetime as parameter', done => TIMES['smalldatetime as parameter'](true, done))
+    it('dates as batch parameters', done => TIMES['dates as batch parameters'](done))
 
     after(done => sql.close(done))
   })

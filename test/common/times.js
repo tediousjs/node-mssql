@@ -237,6 +237,37 @@ module.exports = (sql, driver) => {
 
         done()
       }).catch(done)
+    },
+
+    // With tedious, batch() writes Date parameters into the SQL text as literals, so the server
+    // has to parse each one. UTC only: the literals do not follow useUTC yet.
+    'dates as batch parameters' (done) {
+      const at = (iso, nanosecondDelta) => {
+        const date = new Date(iso)
+        if (nanosecondDelta != null) date.nanosecondDelta = nanosecondDelta
+        return date
+      }
+      const cases = [
+        ['subMicrosecond', sql.DateTime2(7), at('2026-01-01T00:00:00.000Z', 0.0000001), '2026-01-01 00:00:00.0000001'],
+        ['floatDrift', sql.DateTime2(7), at('2026-01-01T00:00:00.001Z', 0.0002532), '2026-01-01 00:00:00.0012532'],
+        ['scale0', sql.DateTime2(0), at('2026-01-01T00:00:00.999Z', 0.0009999), '2026-01-01 00:00:00'],
+        ['threeDigitYear', sql.DateTime2(7), at('0500-06-15T12:00:00.000Z'), '0500-06-15 12:00:00.0000000'],
+        // midday, so the date is in year 1 in every time zone
+        ['firstYear', sql.Date, at('0001-01-01T12:00:00.000Z'), '0001-01-01'],
+        ['time', sql.Time(7), at('1970-01-01T23:59:59.999Z', 0.0009999), '23:59:59.9999999'],
+        ['offset', sql.DateTimeOffset(7), at('2026-01-01T00:00:00.000Z', 0.0000001), '2026-01-01 00:00:00.0000001 +00:00'],
+        ['datetime', sql.DateTime, at('2026-01-01T00:00:00.123Z'), '2026-01-01 00:00:00.123']
+      ]
+
+      const req = new sql.Request()
+      for (const [name, type, value] of cases) req.input(name, type, value)
+      req.batch(`select ${cases.map(([name]) => `convert(nvarchar(40), @${name}, 121) as ${name}`).join(', ')}`).then(result => {
+        for (const [name, , , expected] of cases) {
+          assert.strictEqual(result.recordset[0][name], expected, `@${name} should reach the server as ${expected}`)
+        }
+
+        done()
+      }).catch(done)
     }
   }
 }
