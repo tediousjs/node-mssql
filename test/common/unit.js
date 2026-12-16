@@ -6765,18 +6765,28 @@ describe('transaction failures', () => {
   afterEach(handBackUnhandledErrors)
 
   const tick = () => new Promise(resolve => setImmediate(resolve))
+  // waits until `check` returns true
+  const until = async check => { while (!check()) await tick() }
+
+  // asks the transaction for its connection, as a request does
+  const acquire = (tx, request) => new Promise((resolve, reject) => {
+    tx.acquire(request, (err, connection) => err ? reject(err) : resolve(connection))
+  })
 
   describe('tedious', () => {
     const Transaction = require('../../lib/tedious/transaction')
 
-    // stands in for a tedious connection that begins transactions with `beginTransaction`
-    const connect = beginTransaction => Object.assign(new EventEmitter(), {
+    // stands in for a tedious connection that begins transactions with `beginTransaction`, and
+    // commits and rolls them back as given in `requests`
+    const connect = (beginTransaction, requests = {}) => Object.assign(new EventEmitter(), {
       // the TDS version tedious records from the login, which decides how a transaction name
       // is sent
       config: { options: { tdsVersion: '7_4' } },
       hasError: false,
-      beginTransaction
-    })
+      beginTransaction,
+      commitTransaction (callback) { setImmediate(callback) },
+      rollbackTransaction (callback) { setImmediate(callback) }
+    }, requests)
     const state = connection => ({ hasError: connection.hasError })
 
     // what tedious throws for an isolation level it does not know, before it sends anything
@@ -6795,6 +6805,27 @@ describe('transaction failures', () => {
       finish()
       await pending
       assert.deepStrictEqual(pool.returned, [])
+    })
+
+    it('should refuse other calls with EREQINPROG while begin() waits for its connection', async () => {
+      let lendConnection
+      const pool = lend(state)
+      pool._acquire = () => {
+        pool.lent++
+        return new Promise(resolve => { lendConnection = resolve })
+      }
+      const tx = new Transaction(pool)
+      const pending = tx.begin()
+
+      await assert.rejects(tx.commit(), { code: 'EREQINPROG' }, 'commit() should be refused while begin() runs')
+      await assert.rejects(tx.rollback(), { code: 'EREQINPROG' }, 'rollback() should be refused while begin() runs')
+      await assert.rejects(acquire(tx, {}), { code: 'EREQINPROG' }, 'a request should be refused while begin() runs')
+
+      await until(() => lendConnection)
+      lendConnection(connect(BEGINS))
+      await pending
+      await tx.commit()
+      assert.deepStrictEqual(pool.returned, [{ hasError: false }], 'the connection should go back to the pool as it was once the transaction commits')
     })
 
     it('should give the connection back when tedious throws beginning the transaction', async () => {

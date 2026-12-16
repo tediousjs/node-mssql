@@ -1431,7 +1431,7 @@ __Errors__
 - ENOCONN (`TransactionError`) - No connection is specified for that transaction.
 - ENOTOPEN (`ConnectionError`) - Connection not yet open.
 - ECONNCLOSED (`ConnectionError`) - Connection is closed.
-- EALREADYBEGUN (`TransactionError`) - Transaction has already begun.
+- EALREADYBEGUN (`TransactionError`) - Transaction has already begun, or `begin()` has not finished.
 - EARGS (`TransactionError`) - Invalid isolation level: the `isolationLevel` argument or the transaction's `isolationLevel` property is not one of `sql.ISOLATION_LEVEL`. With a callback, `begin()` throws this error for an invalid argument rather than passing it to the callback.
 - EINJECT (`TransactionError`) - Transaction name is not a string, or is longer than 32 characters (`tedious` driver). See [Transaction names](#transaction-names).
 
@@ -1462,7 +1462,7 @@ transaction.begin(err => {
 
 __Errors__
 - ENOTBEGUN (`TransactionError`) - Transaction has not begun.
-- EREQINPROG (`TransactionError`) - Can't commit transaction. There is a request in progress.
+- EREQINPROG (`TransactionError`) - Can't commit transaction. There is a request in progress, or `begin()`, `commit()` or `rollback()` has not finished.
 
 If the driver reports an error for a commit or rollback request, the pool discards the connection. The server may have committed before the reply was lost. Check the outcome before retrying a write.
 
@@ -1491,7 +1491,7 @@ transaction.begin(err => {
 
 __Errors__
 - ENOTBEGUN (`TransactionError`) - Transaction has not begun.
-- EREQINPROG (`TransactionError`) - Can't rollback transaction. There is a request in progress.
+- EREQINPROG (`TransactionError`) - Can't rollback transaction. There is a request in progress, or `begin()`, `commit()` or `rollback()` has not finished.
 
 See [commit](#commit-callback) for how the pool handles a failed rollback request.
 
