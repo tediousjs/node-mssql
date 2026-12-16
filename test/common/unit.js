@@ -8156,13 +8156,13 @@ describe('datatypes.cast Date formatting', () => {
     assert.strictEqual(cast(utcDate('2026-01-01T00:00:00.005Z'), sql.TYPES.DateTime, {}), "N'2026-01-01 00:00:00.005'")
     assert.strictEqual(cast(utcDate('2026-01-01T00:00:00.123Z'), sql.TYPES.DateTime, {}), "N'2026-01-01 00:00:00.123'")
 
-    // Explicit scale 0 omits fractional part and dot
-    assert.strictEqual(cast(utcDate('2026-01-01T00:00:00.999Z', 0.0009999), sql.TYPES.DateTime2, { scale: 0 }), "N'2026-01-01 00:00:00'")
+    // Explicit scale 0 omits fractional part and dot, and rounds the fraction into the seconds
+    assert.strictEqual(cast(utcDate('2026-01-01T00:00:00.999Z', 0.0009999), sql.TYPES.DateTime2, { scale: 0 }), "N'2026-01-01 00:00:01'")
 
-    // Truncates to explicit scale without trailing zeros
+    // Rounds to explicit scale without trailing zeros
     const d = utcDate('2026-01-01T00:00:00.120Z', 0.0004567)
     assert.strictEqual(cast(d, sql.TYPES.DateTime2, { scale: 3 }), "N'2026-01-01 00:00:00.12'")
-    assert.strictEqual(cast(d, sql.TYPES.DateTime2, { scale: 4 }), "N'2026-01-01 00:00:00.1204'")
+    assert.strictEqual(cast(d, sql.TYPES.DateTime2, { scale: 4 }), "N'2026-01-01 00:00:00.1205'")
     assert.strictEqual(cast(d, sql.TYPES.DateTime2, { scale: '3' }), "N'2026-01-01 00:00:00.12'")
     assert.strictEqual(cast(d, sql.TYPES.DateTime2, { scale: 3n }), "N'2026-01-01 00:00:00.12'")
     assert.strictEqual(cast(d, sql.TYPES.DateTime2, { scale: 9 }), "N'2026-01-01 00:00:00.1204567'")
@@ -8200,7 +8200,8 @@ describe('datatypes.cast Date formatting', () => {
     const backwardYear = utcDate('2026-01-01T00:00:00.000Z', -0.0005)
     const backwardYearMs = backwardYear.getTime()
     assert.strictEqual(cast(backwardYear, sql.TYPES.DateTime2, { scale: 7 }), "N'2025-12-31 23:59:59.9995'")
-    assert.strictEqual(cast(backwardYear, sql.TYPES.DateTime2, { scale: 0 }), "N'2025-12-31 23:59:59'")
+    // half a millisecond rounds to the whole second at scale 0, so the year does not change
+    assert.strictEqual(cast(backwardYear, sql.TYPES.DateTime2, { scale: 0 }), "N'2026-01-01 00:00:00'")
     assert.strictEqual(backwardYear.getTime(), backwardYearMs)
     assert.strictEqual(backwardYear.nanosecondDelta, -0.0005)
   })
@@ -8230,6 +8231,8 @@ describe('datatypes.cast Date formatting', () => {
       acquire (request, callback) { callback(null, connection, {}) },
       release () {}
     }
+    // tedious keeps the resolved connection options here
+    connection.config = { options: { useUTC: true } }
 
     const req = new TediousRequest(pool)
     req.input('d1', sql.DateTime2, utcDate('2026-01-01T00:00:00.000Z', 0.0000001))
@@ -8246,11 +8249,121 @@ describe('datatypes.cast Date formatting', () => {
     for (const assign of [
       "@d1 = N'2026-01-01 00:00:00.0000001'",
       "@d2 = N'2026-01-01 00:00:00.0012532'",
-      "@d3 = N'2026-01-01 00:00:00'",
+      "@d3 = N'2026-01-01 00:00:01'",
       "@d4 = N'2026-01-01 00:00:00.123'",
       "@d5 = N'0500-06-15 12:00:00'"
     ]) {
       assert.ok(batches[0].includes(assign), `the batch should contain ${assign}, got: ${batches[0]}`)
     }
+  })
+})
+
+describe('tedious batch() Date parameters match query()', () => {
+  const TediousRequest = require('../../lib/tedious/request')
+  const { EventEmitter } = require('node:events')
+
+  const at = (value, nanosecondDelta) => {
+    const date = new Date(value)
+    if (nanosecondDelta !== undefined) date.nanosecondDelta = nanosecondDelta
+    return date
+  }
+
+  // Sends one batch() through a stub connection with the given tedious options, and returns
+  // the SQL text that tedious would send.
+  const batchText = async (useUTC, inputs) => {
+    const batches = []
+    const connection = Object.assign(new EventEmitter(), {
+      config: { options: { useUTC } },
+      cancel () {},
+      execSqlBatch (req) {
+        batches.push(req.sqlTextOrProcedure)
+        setImmediate(() => req.callback(null))
+      }
+    })
+    const pool = {
+      connected: true,
+      config: {},
+      acquire (request, callback) { callback(null, connection, {}) },
+      release () {}
+    }
+
+    const req = new TediousRequest(pool)
+    for (const [name, type, value] of inputs) req.input(name, type, value)
+    await req.batch('select 1')
+    return batches[0]
+  }
+
+  // The local fields only differ from the UTC fields away from UTC. New York is west of UTC.
+  const savedTZ = process.env.TZ
+  before(function () {
+    process.env.TZ = 'America/New_York'
+    if (new Date(Date.UTC(2026, 0, 1)).getTimezoneOffset() !== 300) {
+      this.skip()
+    }
+  })
+
+  after(() => {
+    if (savedTZ === undefined) {
+      delete process.env.TZ
+    } else {
+      process.env.TZ = savedTZ
+    }
+  })
+
+  it('should write the local date and time when useUTC is false', () => {
+    const noon = new Date(2026, 0, 1, 12)
+    assert.strictEqual(cast(noon, sql.TYPES.DateTime2, { scale: 0, useUTC: false }), "N'2026-01-01 12:00:00'")
+    assert.strictEqual(cast(noon, sql.TYPES.DateTime2, { scale: 0, useUTC: true }), "N'2026-01-01 17:00:00'")
+    assert.strictEqual(cast(noon, sql.TYPES.DateTime2, { scale: 0 }), "N'2026-01-01 17:00:00'", 'useUTC should default to true as in tedious')
+    assert.strictEqual(cast(noon, sql.TYPES.DateTime, { useUTC: false }), "N'2026-01-01 12:00:00'")
+    assert.strictEqual(cast(noon, sql.TYPES.SmallDateTime, { useUTC: false }), "N'2026-01-01 12:00:00'")
+    assert.strictEqual(cast(noon, sql.TYPES.Time, { scale: 0, useUTC: false }), "N'2026-01-01 12:00:00'")
+
+    const lateEvening = at('2026-01-02T03:30:00Z')
+    assert.strictEqual(cast(lateEvening, sql.TYPES.Date, { useUTC: false }), "N'2026-01-01'")
+    assert.strictEqual(cast(lateEvening, sql.TYPES.Date, { useUTC: true }), "N'2026-01-02'")
+
+    const local = new Date(2026, 5, 15, 8, 30)
+    local.setFullYear(50)
+    assert.strictEqual(cast(local, sql.TYPES.DateTime2, { scale: 0, useUTC: false }), "N'0050-06-15 08:30:00'", 'a local year below 100 should not become 19xx')
+  })
+
+  it('should write a datetimeoffset in UTC whatever useUTC is, as tedious does', () => {
+    const value = at('2026-06-01T10:00:00.123Z')
+    assert.strictEqual(cast(value, sql.TYPES.DateTimeOffset, { scale: 7, useUTC: false }), "N'2026-06-01 10:00:00.123'")
+    assert.strictEqual(cast(value, sql.TYPES.DateTimeOffset, { scale: 7, useUTC: true }), "N'2026-06-01 10:00:00.123'")
+  })
+
+  it('should round the fraction to the declared scale', () => {
+    assert.strictEqual(cast(at('2026-01-01T00:00:00.001Z', 0.0009), sql.TYPES.DateTime2, { scale: 3 }), "N'2026-01-01 00:00:00.002'")
+    assert.strictEqual(cast(at('2026-01-01T00:00:00.900Z'), sql.TYPES.DateTime2, { scale: 0 }), "N'2026-01-01 00:00:01'")
+    assert.strictEqual(cast(at('2026-01-01T00:00:00.400Z'), sql.TYPES.DateTime2, { scale: 0 }), "N'2026-01-01 00:00:00'")
+    assert.strictEqual(cast(at('2026-01-01T00:00:00.000Z', 0.0005), sql.TYPES.DateTime2, { scale: 3 }), "N'2026-01-01 00:00:00.001'", 'a half step should round up as Math.round does in tedious')
+    assert.strictEqual(cast(at('2026-01-01T00:00:00.123Z', 0.00045), sql.TYPES.DateTimeOffset, { scale: 4 }), "N'2026-01-01 00:00:00.1235'")
+    assert.strictEqual(cast(at('2026-01-01T10:00:00.600Z'), sql.TYPES.Time, { scale: 0 }), "N'2026-01-01 10:00:01'")
+    assert.strictEqual(cast(at('2026-12-31T23:59:59.500Z'), sql.TYPES.DateTime2, { scale: 0 }), "N'2027-01-01 00:00:00'", 'rounding should carry into the next year')
+  })
+
+  it('should keep at most 3 fractional digits for datetime and drop the seconds of smalldatetime', () => {
+    const value = at('2026-01-01T10:00:45.123Z', 0.0004567)
+    assert.strictEqual(cast(value, sql.TYPES.DateTime, {}), "N'2026-01-01 10:00:45.123'", 'datetime should ignore nanosecondDelta as tedious does')
+    assert.strictEqual(cast(at('2026-01-01T23:59:59.999Z'), sql.TYPES.DateTime, {}), "N'2026-01-01 23:59:59.999'", 'the server should round datetime to 1/300 second as tedious does')
+    assert.strictEqual(cast(value, sql.TYPES.SmallDateTime, {}), "N'2026-01-01 10:00:00'", 'smalldatetime should drop the seconds as tedious does')
+  })
+
+  it('should write only the date for date, so the time cannot move it to another day', () => {
+    assert.strictEqual(cast(at('2026-01-01T23:59:59.999Z', 0.001), sql.TYPES.Date, {}), "N'2026-01-01'")
+    assert.strictEqual(cast(at('2026-01-01T00:00:00.000Z', -0.0005), sql.TYPES.Date, {}), "N'2026-01-01'")
+  })
+
+  it('should write the literals with the useUTC option of the connection', async () => {
+    const noon = new Date(2026, 0, 1, 12)
+
+    const utc = await batchText(true, [['noon', sql.DateTime2(0), noon], ['day', sql.Date, noon]])
+    assert.ok(utc.includes("@noon = N'2026-01-01 17:00:00'"), `the batch should use UTC fields, got: ${utc}`)
+    assert.ok(utc.includes("@day = N'2026-01-01'"), `the batch should write only the date, got: ${utc}`)
+
+    const local = await batchText(false, [['noon', sql.DateTime2(0), noon]])
+    assert.ok(local.includes("@noon = N'2026-01-01 12:00:00'"), `the batch should use local fields, got: ${local}`)
   })
 })

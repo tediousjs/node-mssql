@@ -240,34 +240,65 @@ module.exports = (sql, driver) => {
     },
 
     // With tedious, batch() writes Date parameters into the SQL text as literals, so the server
-    // has to parse each one. UTC only: the literals do not follow useUTC yet.
-    'dates as batch parameters' (done) {
+    // has to parse each one. The server has to store what query() stores for the same value.
+    'dates as batch parameters' (utc, done) {
+      // The local fields differ from the UTC fields only away from UTC, so the test moves to
+      // New York (west of UTC) to check useUTC: false where the tests run in UTC too.
+      const savedTZ = process.env.TZ
+      process.env.TZ = 'America/New_York'
+      const finish = err => {
+        if (savedTZ === undefined) {
+          delete process.env.TZ
+        } else {
+          process.env.TZ = savedTZ
+        }
+        done(err)
+      }
+
       const at = (iso, nanosecondDelta) => {
         const date = new Date(iso)
         if (nanosecondDelta != null) date.nanosecondDelta = nanosecondDelta
         return date
       }
+      // [name, type, value, what the server stores with useUTC: true]
       const cases = [
         ['subMicrosecond', sql.DateTime2(7), at('2026-01-01T00:00:00.000Z', 0.0000001), '2026-01-01 00:00:00.0000001'],
         ['floatDrift', sql.DateTime2(7), at('2026-01-01T00:00:00.001Z', 0.0002532), '2026-01-01 00:00:00.0012532'],
-        ['scale0', sql.DateTime2(0), at('2026-01-01T00:00:00.999Z', 0.0009999), '2026-01-01 00:00:00'],
+        ['scale0', sql.DateTime2(0), at('2026-01-01T00:00:00.999Z', 0.0009999), '2026-01-01 00:00:01'],
+        ['round3', sql.DateTime2(3), at('2026-01-01T00:00:00.001Z', 0.0009), '2026-01-01 00:00:00.002'],
+        ['round0', sql.DateTime2(0), at('2026-01-01T00:00:00.900Z'), '2026-01-01 00:00:01'],
         ['threeDigitYear', sql.DateTime2(7), at('0500-06-15T12:00:00.000Z'), '0500-06-15 12:00:00.0000000'],
         // midday, so the date is in year 1 in every time zone
         ['firstYear', sql.Date, at('0001-01-01T12:00:00.000Z'), '0001-01-01'],
+        ['lateEvening', sql.Date, at('2026-01-02T03:30:00.000Z'), '2026-01-02'],
         ['time', sql.Time(7), at('1970-01-01T23:59:59.999Z', 0.0009999), '23:59:59.9999999'],
+        ['timeRound0', sql.Time(0), at('1970-01-01T10:00:00.600Z'), '10:00:01'],
         ['offset', sql.DateTimeOffset(7), at('2026-01-01T00:00:00.000Z', 0.0000001), '2026-01-01 00:00:00.0000001 +00:00'],
-        ['datetime', sql.DateTime, at('2026-01-01T00:00:00.123Z'), '2026-01-01 00:00:00.123']
+        ['datetime', sql.DateTime, at('2026-01-01T00:00:00.123Z'), '2026-01-01 00:00:00.123'],
+        ['datetimeDelta', sql.DateTime, at('2026-01-01T00:00:00.123Z', 0.0004567), '2026-01-01 00:00:00.123'],
+        ['datetimeRound', sql.DateTime, at('2026-01-01T00:00:00.005Z'), '2026-01-01 00:00:00.007'],
+        ['smalldatetime', sql.SmallDateTime, at('2026-01-01T10:00:45.123Z', 0.0004), '2026-01-01 10:00:00.000']
       ]
 
-      const req = new sql.Request()
-      for (const [name, type, value] of cases) req.input(name, type, value)
-      req.batch(`select ${cases.map(([name]) => `convert(nvarchar(40), @${name}, 121) as ${name}`).join(', ')}`).then(result => {
-        for (const [name, , , expected] of cases) {
-          assert.strictEqual(result.recordset[0][name], expected, `@${name} should reach the server as ${expected}`)
-        }
+      // query() keeps the local offset of a datetimeoffset and batch() writes +00:00, so the
+      // instants are compared
+      const select = cases.map(([name]) => name === 'offset'
+        ? `convert(nvarchar(40), switchoffset(@${name}, '+00:00'), 121) as ${name}`
+        : `convert(nvarchar(40), @${name}, 121) as ${name}`).join(', ')
+      const run = mode => {
+        const req = new sql.Request()
+        for (const [name, type, value] of cases) req.input(name, type, value)
+        return req[mode](`select ${select}`).then(result => result.recordset[0])
+      }
 
-        done()
-      }).catch(done)
+      Promise.all([run('query'), run('batch')]).then(([query, batch]) => {
+        for (const [name, , , expected] of cases) {
+          assert.strictEqual(batch[name], query[name], `@${name} should reach the server through batch() as it does through query()`)
+          if (utc) {
+            assert.strictEqual(batch[name], expected, `@${name} should reach the server as ${expected}`)
+          }
+        }
+      }).then(() => finish(), finish)
     }
   }
 }
