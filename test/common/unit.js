@@ -7,7 +7,7 @@ const assert = require('node:assert')
 const { Readable, Writable } = require('node:stream')
 const udt = require('../../lib/udt')
 const { assertSafeProcedureName } = require('../../lib/utils')
-const { declare } = require('../../lib/datatypes')
+const { cast, declare } = require('../../lib/datatypes')
 const BasePool = require('../../lib/base/connection-pool')
 const ConnectionPool = require('../../lib/tedious/connection-pool')
 
@@ -8091,5 +8091,173 @@ describe('tedious bulk load table path', () => {
     Object.defineProperty(t, 'path', { get () { return ++reads === 1 ? '[dbo].[t]' : '[t];x' } })
     await assert.rejects(bulk(request, t), err => err.code === 'EINJECT', 'a path that changes after it was checked should be rejected where it is written')
     assert.deepStrictEqual(paths, [], 'tedious should not be given the changed path')
+  })
+})
+
+describe('datatypes.cast Date formatting', () => {
+  const TediousRequest = require('../../lib/tedious/request')
+  const { EventEmitter } = require('node:events')
+
+  const utcDate = (iso, nanosecondDelta) => {
+    const d = new Date(iso)
+    if (nanosecondDelta !== undefined) d.nanosecondDelta = nanosecondDelta
+    return d
+  }
+
+  it('should format sub-microsecond nanosecondDelta without scientific notation', () => {
+    for (let k = 1; k <= 9; k++) {
+      const d = utcDate('2026-01-01T00:00:00.000Z', k / 1e7)
+      assert.strictEqual(
+        cast(d, sql.TYPES.DateTime2, { scale: 7 }),
+        `N'2026-01-01 00:00:00.000000${k}'`,
+        `100ns step ${k} should not emit scientific notation`
+      )
+    }
+
+    // Smaller scales must also never emit e- / e-7
+    const d1 = utcDate('2026-01-01T00:00:00.000Z', 0.0000001)
+    for (let scale = 0; scale <= 6; scale++) {
+      assert.strictEqual(
+        cast(d1, sql.TYPES.DateTime2, { scale }),
+        "N'2026-01-01 00:00:00'",
+        `scale ${scale} with 100ns delta should emit no scientific notation`
+      )
+    }
+  })
+
+  it('should preserve exact 100ns precision despite IEEE-754 addition drift', () => {
+    assert.strictEqual(
+      cast(utcDate('2026-01-01T00:00:00.001Z', 0.0002532), sql.TYPES.DateTime2, { scale: 7 }),
+      "N'2026-01-01 00:00:00.0012532'"
+    )
+    assert.strictEqual(
+      cast(utcDate('2026-01-01T00:00:00.001Z', 0.0006), sql.TYPES.DateTime2, { scale: 4 }),
+      "N'2026-01-01 00:00:00.0016'"
+    )
+    assert.strictEqual(
+      cast(utcDate('2026-01-01T00:00:00.001Z', 0.00028), sql.TYPES.DateTime2, { scale: 5 }),
+      "N'2026-01-01 00:00:00.00128'"
+    )
+    assert.strictEqual(
+      cast(utcDate('2026-01-01T00:00:00.001Z', 0.00028), sql.TYPES.DateTime2, { scale: 6 }),
+      "N'2026-01-01 00:00:00.00128'"
+    )
+    assert.strictEqual(
+      cast(utcDate('2026-12-31T23:59:59.999Z', 0.0009999), sql.TYPES.DateTime2, { scale: 7 }),
+      "N'2026-12-31 23:59:59.9999999'"
+    )
+  })
+
+  it('should handle scale options, missing options, and trailing zeros cleanly', () => {
+    // Plain Date values keep at most 3 fractional digits so legacy datetime / smalldatetime accept them
+    assert.strictEqual(cast(utcDate('2026-01-01T00:00:00.000Z'), sql.TYPES.DateTime, {}), "N'2026-01-01 00:00:00'")
+    assert.strictEqual(cast(utcDate('2026-01-01T00:00:00.000Z', 0), sql.TYPES.DateTime2, { scale: 7 }), "N'2026-01-01 00:00:00'")
+    assert.strictEqual(cast(utcDate('2026-01-01T00:00:00.100Z'), sql.TYPES.DateTime, {}), "N'2026-01-01 00:00:00.1'")
+    assert.strictEqual(cast(utcDate('2026-01-01T00:00:00.005Z'), sql.TYPES.DateTime, {}), "N'2026-01-01 00:00:00.005'")
+    assert.strictEqual(cast(utcDate('2026-01-01T00:00:00.123Z'), sql.TYPES.DateTime, {}), "N'2026-01-01 00:00:00.123'")
+
+    // Explicit scale 0 omits fractional part and dot
+    assert.strictEqual(cast(utcDate('2026-01-01T00:00:00.999Z', 0.0009999), sql.TYPES.DateTime2, { scale: 0 }), "N'2026-01-01 00:00:00'")
+
+    // Truncates to explicit scale without trailing zeros
+    const d = utcDate('2026-01-01T00:00:00.120Z', 0.0004567)
+    assert.strictEqual(cast(d, sql.TYPES.DateTime2, { scale: 3 }), "N'2026-01-01 00:00:00.12'")
+    assert.strictEqual(cast(d, sql.TYPES.DateTime2, { scale: 4 }), "N'2026-01-01 00:00:00.1204'")
+    assert.strictEqual(cast(d, sql.TYPES.DateTime2, { scale: '3' }), "N'2026-01-01 00:00:00.12'")
+    assert.strictEqual(cast(d, sql.TYPES.DateTime2, { scale: 3n }), "N'2026-01-01 00:00:00.12'")
+    assert.strictEqual(cast(d, sql.TYPES.DateTime2, { scale: 9 }), "N'2026-01-01 00:00:00.1204567'")
+
+    // Omitted or null options default to scale 7; negative / NaN scale omits fractional part
+    assert.strictEqual(cast(utcDate('2026-01-01T00:00:00.000Z', 0.0000001), sql.TYPES.DateTime2), "N'2026-01-01 00:00:00.0000001'")
+    assert.strictEqual(cast(utcDate('2026-01-01T00:00:00.000Z', 0.0000001), sql.TYPES.DateTime2, null), "N'2026-01-01 00:00:00.0000001'")
+    assert.strictEqual(cast(d, sql.TYPES.DateTime2, { scale: -1 }), "N'2026-01-01 00:00:00'")
+    assert.strictEqual(cast(d, sql.TYPES.DateTime2, { scale: NaN }), "N'2026-01-01 00:00:00'")
+  })
+
+  it('should zero-pad years below 1000 to four digits and pad multi-digit fractional fields', () => {
+    assert.strictEqual(cast(utcDate('0001-01-01T00:00:00.000Z'), sql.TYPES.DateTime2, { scale: 7 }), "N'0001-01-01 00:00:00'")
+    assert.strictEqual(cast(utcDate('0042-05-06T07:08:09.000Z', 0.0001), sql.TYPES.DateTime2, { scale: 7 }), "N'0042-05-06 07:08:09.0001'")
+    assert.strictEqual(cast(utcDate('0999-12-31T23:59:59.000Z', 0.000001), sql.TYPES.DateTime2, { scale: 7 }), "N'0999-12-31 23:59:59.000001'")
+
+    // Negative BCE year should not get corrupt '00-5' padding
+    const bce = new Date(0)
+    bce.setUTCFullYear(-5, 0, 1)
+    bce.setUTCHours(0, 0, 0, 0)
+    assert.strictEqual(cast(bce, sql.TYPES.DateTime2, { scale: 7 }), "N'-5-01-01 00:00:00'")
+  })
+
+  it('should carry into the next or previous second consistently across scales without mutating Date', () => {
+    const forwardYear = utcDate('2026-12-31T23:59:59.999Z', 0.00099996)
+    const forwardYearMs = forwardYear.getTime()
+    assert.strictEqual(cast(forwardYear, sql.TYPES.DateTime2, { scale: 7 }), "N'2027-01-01 00:00:00'")
+    assert.strictEqual(cast(forwardYear, sql.TYPES.DateTime2, { scale: 0 }), "N'2027-01-01 00:00:00'")
+    assert.strictEqual(forwardYear.getTime(), forwardYearMs)
+    assert.strictEqual(forwardYear.nanosecondDelta, 0.00099996)
+
+    const forwardMinute = utcDate('2026-01-01T00:00:59.999Z', 0.0010001)
+    assert.strictEqual(cast(forwardMinute, sql.TYPES.DateTime2, { scale: 7 }), "N'2026-01-01 00:01:00.0000001'")
+    assert.strictEqual(cast(forwardMinute, sql.TYPES.DateTime2, { scale: 0 }), "N'2026-01-01 00:01:00'")
+
+    // Negative nanosecondDelta: intra-second and backward across year boundary
+    assert.strictEqual(
+      cast(utcDate('2026-01-01T00:00:00.500Z', -0.0005), sql.TYPES.DateTime2, { scale: 7 }),
+      "N'2026-01-01 00:00:00.4995'"
+    )
+    const backwardYear = utcDate('2026-01-01T00:00:00.000Z', -0.0005)
+    const backwardYearMs = backwardYear.getTime()
+    assert.strictEqual(cast(backwardYear, sql.TYPES.DateTime2, { scale: 7 }), "N'2025-12-31 23:59:59.9995'")
+    assert.strictEqual(cast(backwardYear, sql.TYPES.DateTime2, { scale: 0 }), "N'2025-12-31 23:59:59'")
+    assert.strictEqual(backwardYear.getTime(), backwardYearMs)
+    assert.strictEqual(backwardYear.nanosecondDelta, -0.0005)
+  })
+
+  it('should ignore non-finite or non-numeric nanosecondDelta and handle Invalid Date safely', () => {
+    for (const badDelta of [NaN, Infinity, -Infinity, 'abc']) {
+      assert.strictEqual(
+        cast(utcDate('2026-01-01T00:00:00.123Z', badDelta), sql.TYPES.DateTime2, { scale: 7 }),
+        "N'2026-01-01 00:00:00.123'",
+        `bad nanosecondDelta (${String(badDelta)}) should preserve valid milliseconds`
+      )
+    }
+
+    assert.strictEqual(
+      cast(new Date(NaN), sql.TYPES.DateTime2, { scale: 7 }),
+      "N'NaN-NaN-NaN NaN:NaN:NaN'"
+    )
+  })
+
+  it('should emit valid T-SQL date literals in tedious batch() statements', async () => {
+    const batches = []
+    const connection = Object.assign(new EventEmitter(), {
+      cancel () {},
+      execSqlBatch (req) {
+        batches.push(req.sqlTextOrProcedure)
+        setImmediate(() => req.callback(null))
+      }
+    })
+    const pool = {
+      connected: true,
+      config: {},
+      acquire (request, callback) { callback(null, connection, {}) },
+      release () {}
+    }
+
+    const req = new TediousRequest(pool)
+    req.input('d1', sql.DateTime2, utcDate('2026-01-01T00:00:00.000Z', 0.0000001))
+    req.input('d2', sql.DateTime2(7), utcDate('2026-01-01T00:00:00.001Z', 0.0002532))
+    req.input('d3', sql.DateTime2(0), utcDate('2026-01-01T00:00:00.999Z', 0.0009999))
+    req.input('d4', sql.DateTime, utcDate('2026-01-01T00:00:00.123Z'))
+    req.input('d5', sql.DateTime2, utcDate('0500-06-15T12:00:00.000Z'))
+
+    await new Promise((resolve, reject) => {
+      req.batch('select @d1, @d2, @d3, @d4, @d5', (err, result) => err ? reject(err) : resolve(result))
+    })
+
+    assert.strictEqual(batches.length, 1)
+    assert.ok(batches[0].includes("@d1 = N'2026-01-01 00:00:00.0000001'"), `unexpected batch SQL: ${batches[0]}`)
+    assert.ok(batches[0].includes("@d2 = N'2026-01-01 00:00:00.0012532'"), `unexpected batch SQL: ${batches[0]}`)
+    assert.ok(batches[0].includes("@d3 = N'2026-01-01 00:00:00'"), `unexpected batch SQL: ${batches[0]}`)
+    assert.ok(batches[0].includes("@d4 = N'2026-01-01 00:00:00.123'"), `unexpected batch SQL: ${batches[0]}`)
+    assert.ok(batches[0].includes("@d5 = N'0500-06-15 12:00:00'"), `unexpected batch SQL: ${batches[0]}`)
   })
 })
