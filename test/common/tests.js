@@ -680,6 +680,59 @@ module.exports = (sql, driver) => {
         .then(() => done(), done)
     },
 
+    'query with output parameters and a command that ends before they are selected' (mode, done) {
+      const run = async arrayRowMode => {
+        const req = new TestRequest()
+        req.arrayRowMode = arrayRowMode
+        req.output('total', sql.Int)
+        const result = await req[mode]('select 7 as a; set @total = 5; return')
+        const label = arrayRowMode ? 'array rows' : 'object rows'
+        assert.deepStrictEqual(result.recordsets, [[arrayRowMode ? [7] : { a: 7 }]], `${label}: the last result of the command should be kept`)
+        // query() on tedious gets its output parameters from the server's response to the
+        // statement it runs, so it has them; a batch gets them only from a SELECT that it adds
+        if (mode === 'batch') {
+          assert.deepStrictEqual(result.output, {}, `${label}: no output parameters should be reported, as they were not selected`)
+        }
+      }
+
+      run(false)
+        .then(() => run(true))
+        .then(() => done(), done)
+    },
+
+    'query with output parameters and a result with a ___return___ column' (mode, done) {
+      const run = async (arrayRowMode, stream) => {
+        const req = new TestRequest()
+        req.arrayRowMode = arrayRowMode
+        req.stream = stream
+        req.output('total', sql.Int)
+        const recordsets = []
+        const rows = []
+        const errors = []
+        req.on('recordset', columns => recordsets.push(columns))
+        req.on('row', row => rows.push(row))
+        req.on('error', err => errors.push(err))
+        const result = await req[mode]('select 2 as [___return___], 3 as n; set @total = 5')
+        const label = `${arrayRowMode ? 'array' : 'object'} rows, ${stream ? 'streamed' : 'buffered'}`
+        const row = arrayRowMode ? [2, 3] : { ___return___: 2, n: 3 }
+
+        assert.deepStrictEqual(errors, [], `${label}: the request should emit no errors`)
+        assert.deepStrictEqual(result.output, { total: 5 }, `${label}: the output parameter should be reported`)
+        if (stream) {
+          assert.strictEqual(recordsets.length, 1, `${label}: the result of the command should be streamed`)
+          assert.deepStrictEqual(rows, [row], `${label}: the row of the command should be streamed`)
+        } else {
+          assert.deepStrictEqual(result.recordsets, [[row]], `${label}: the result of the command should be kept`)
+        }
+      }
+
+      run(false, false)
+        .then(() => run(true, false))
+        .then(() => run(false, true))
+        .then(() => run(true, true))
+        .then(() => done(), done)
+    },
+
     'query with duplicate parameters throws' (done) {
       const req = new TestRequest()
       try {

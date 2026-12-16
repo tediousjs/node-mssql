@@ -816,6 +816,64 @@ describe('batch output parameters (tedious)', () => {
   })
 })
 
+describe('batch results and output parameters (tedious)', () => {
+  const { EventEmitter } = require('node:events')
+  const tds = require('tedious')
+  const Request = require('../../lib/tedious/request')
+  // each result is its column names and the values of its one row
+  const OUTPUT = [['___return___', 'total', 'other'], [1, 5, null]]
+
+  // a batch request with the output parameters `total` and `other`, whose batch gives `results`
+  const batchRequest = (...results) => {
+    const connection = new EventEmitter()
+    connection.execSqlBatch = req => {
+      results.forEach(([names, values], index) => {
+        const columns = names.map(colName => ({ colName, type: tds.TYPES.Int, dataLength: 4, flags: 0 }))
+        req.emit('columnMetadata', columns)
+        req.emit('row', columns.map((metadata, i) => ({ metadata, value: values[i] })))
+        req.emit('done', 1, index < results.length - 1)
+      })
+      req.callback(undefined, 0)
+    }
+    const pool = new BasePool({})
+    pool._connected = true
+    pool._acquire = () => Promise.resolve(connection)
+    pool.release = () => pool
+    return new Request(pool).output('total', sql.Int).output('other', sql.Int)
+  }
+
+  for (const arrayRowMode of [false, true]) {
+    it(`should keep the last result of a batch that ends before the output parameters are selected${arrayRowMode ? ', in array row mode' : ''}`, async () => {
+      const request = batchRequest([['a'], [7]])
+      request.arrayRowMode = arrayRowMode
+      const result = await request.batch('select 7 as a; set @total = 5; return')
+      assert.deepStrictEqual(result.recordsets, [[arrayRowMode ? [7] : { a: 7 }]], 'the last result of the batch should be kept')
+      assert.deepStrictEqual(result.output, {}, 'no output parameters should be reported, as they were not selected')
+    })
+
+    it(`should stream a result of the batch that has a ___return___ column${arrayRowMode ? ', in array row mode' : ''}`, async () => {
+      const request = batchRequest([['___return___', 'n'], [2, 3]], OUTPUT)
+      request.arrayRowMode = arrayRowMode
+      request.stream = true
+      const recordsets = []
+      const rows = []
+      request.on('recordset', columns => recordsets.push(Object.values(columns).map(column => column.name)))
+      request.on('row', row => rows.push(row))
+      const result = await request.batch('select 2 as [___return___], 3 as n; set @total = 5')
+      assert.deepStrictEqual(recordsets, [['___return___', 'n']], 'the result of the batch should be streamed')
+      assert.deepStrictEqual(rows, [arrayRowMode ? [2, 3] : { ___return___: 2, n: 3 }], 'the row of the batch should be streamed')
+      assert.deepStrictEqual(result.output, { total: 5, other: null }, 'the output parameters should be reported')
+    })
+  }
+
+  it('should keep a result of the batch with the same columns as the output parameters when it is not the last', async () => {
+    const request = batchRequest([['___return___', 'total', 'other'], [1, 8, 9]], OUTPUT)
+    const result = await request.batch('select 1 as [___return___], 8 as total, 9 as other; set @total = 5')
+    assert.deepStrictEqual(result.recordsets, [[{ ___return___: 1, total: 8, other: 9 }]], 'the result of the batch should be kept')
+    assert.deepStrictEqual(result.output, { total: 5, other: null }, 'the output parameters should come from the last result')
+  })
+})
+
 describe('a value handler that throws (tedious)', () => {
   const { EventEmitter } = require('node:events')
   const tds = require('tedious')
@@ -3648,6 +3706,49 @@ describe('msnodesqlv8 query events', () => {
       const result = await request.batch('select 2 as [___return___], 3 as n; select 1 as [___return___], 8 as other, 9 as total; set @total = 5')
       assert.deepStrictEqual(result.recordsets, [[[2, 3]], [[1, 8, 9]]], 'the rows of the command should stay arrays')
       assert.deepStrictEqual(result.output, { total: 5, other: null }, 'the output parameters should come from their own row')
+    })
+
+    for (const method of ['query', 'batch']) {
+      for (const arrayRowMode of [false, true]) {
+        it(`should keep the last result of ${method}() when the command ends before the output parameters are selected${arrayRowMode ? ', in array row mode' : ''}`, async () => {
+          const { request } = outputRequest([['a'], [7]])
+          request.arrayRowMode = arrayRowMode
+          const result = await request[method]('select 7 as a; set @total = 5; return')
+          assert.deepStrictEqual(result.recordsets, [[arrayRowMode ? [7] : { a: 7 }]], 'the last result of the command should be kept')
+          assert.deepStrictEqual(result.output, {}, 'no output parameters should be reported, as they were not selected')
+        })
+
+        it(`should stream a result of ${method}() that has a ___return___ column${arrayRowMode ? ', in array row mode' : ''}`, async () => {
+          const { request } = outputRequest([['___return___', 'n'], [2, 3]], OUTPUT)
+          request.arrayRowMode = arrayRowMode
+          const events = await streamed(request, method, 'select 2 as [___return___], 3 as n; set @total = 5')
+          assert.deepStrictEqual(events.recordsets, [['___return___', 'n']], 'the result of the command should be streamed')
+          assert.deepStrictEqual(events.rows, [arrayRowMode ? [2, 3] : { ___return___: 2, n: 3 }], 'the row of the command should be streamed')
+          assert.deepStrictEqual(events.output, { total: 5, other: null }, 'the output parameters should be reported when done')
+        })
+      }
+    }
+
+    it('should keep a result of the command with the same columns as the output parameters when it is not the last', async () => {
+      const { request } = outputRequest([['___return___', 'total', 'other'], [1, 8, 9]], OUTPUT)
+      const result = await request.query('select 1 as [___return___], 8 as total, 9 as other; set @total = 5')
+      assert.deepStrictEqual(result.recordsets, [[{ ___return___: 1, total: 8, other: 9 }]], 'the result of the command should be kept')
+      assert.deepStrictEqual(result.output, { total: 5, other: null }, 'the output parameters should come from the last result')
+    })
+
+    it('should report no output parameters from a stream when a value handler throws on their row', async () => {
+      sql.valueHandler.set(sql.TYPES.Int, value => {
+        if (value === 5) throw new Error('thrown by the value handler')
+        return value
+      })
+      try {
+        const { request } = outputRequest(COMMAND, OUTPUT)
+        const events = await streamed(request, 'query', 'select 2 as n, 3 as n; set @total = 5')
+        assert.strictEqual(events.errors.length, 1, 'the value handler\'s error should be streamed')
+        assert.deepStrictEqual(events.output, {}, 'no output parameters should be reported from a row that was not built')
+      } finally {
+        sql.valueHandler.clear()
+      }
     })
 
     it('should not take the output parameters of a stream from a result of the command', async () => {
