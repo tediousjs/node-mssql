@@ -643,6 +643,43 @@ module.exports = (sql, driver) => {
       }).catch(done)
     },
 
+    'query with output parameters in array row mode and streams' (mode, done) {
+      const run = async (arrayRowMode, stream) => {
+        const req = new TestRequest()
+        req.arrayRowMode = arrayRowMode
+        req.stream = stream
+        req.output('total', sql.Int)
+        req.output('other', sql.Int)
+        const recordsets = []
+        const rows = []
+        const errors = []
+        req.on('recordset', columns => recordsets.push(columns))
+        req.on('row', row => rows.push(row))
+        req.on('error', err => errors.push(err))
+        const result = await req[mode]('select 2 as n, 3 as n; set @total = 5')
+        const label = `${arrayRowMode ? 'array' : 'object'} rows, ${stream ? 'streamed' : 'buffered'}`
+        const row = arrayRowMode ? [2, 3] : { n: [2, 3] }
+
+        assert.deepStrictEqual(errors, [], `${label}: the request should emit no errors`)
+        assert.deepStrictEqual(result.output, { total: 5, other: null }, `${label}: the output parameters should be keyed by name`)
+        if (stream) {
+          assert.strictEqual(recordsets.length, 1, `${label}: only the result of the command should be streamed`)
+          assert.deepStrictEqual(rows, [row], `${label}: only the row of the command should be streamed`)
+        } else {
+          assert.deepStrictEqual(result.recordsets, [[row]], `${label}: the output parameters should not be a result`)
+        }
+        if (arrayRowMode && mode === 'query') {
+          assert.strictEqual(result.columns.length, 1, `${label}: the columns should be those of the result of the command only`)
+        }
+      }
+
+      run(false, false)
+        .then(() => run(true, false))
+        .then(() => run(false, true))
+        .then(() => run(true, true))
+        .then(() => done(), done)
+    },
+
     'query with duplicate parameters throws' (done) {
       const req = new TestRequest()
       try {

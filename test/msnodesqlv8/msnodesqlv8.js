@@ -111,6 +111,8 @@ describe('msnodesqlv8', function () {
     it('query with input parameters (batch)', done => TESTS['query with input parameters']('batch', done))
     it('query with output parameters', done => TESTS['query with output parameters']('query', done))
     it('query with output parameters (batch)', done => TESTS['query with output parameters']('batch', done))
+    it('query with output parameters in array row mode and streams', done => TESTS['query with output parameters in array row mode and streams']('query', done))
+    it('query with output parameters in array row mode and streams (batch)', done => TESTS['query with output parameters in array row mode and streams']('batch', done))
     it('query with duplicate parameters throws', done => TESTS['query with duplicate parameters throws'](done))
     it('query parameters can be replaced', done => TESTS['query parameters can be replaced'](done))
     it('parameters with length as max', done => TESTS['parameters with length as max'](done))
