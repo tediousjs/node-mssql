@@ -2520,7 +2520,7 @@ module.exports = (sql, driver) => {
         const tx = pool.transaction()
         await tx.begin()
         const query = tx.request().query('select 1')
-        await Promise.all([query, assert.rejects(tx[method](), { code: 'EREQINPROG' })])
+        await Promise.all([query, assert.rejects(tx[method](), { code: 'EREQINPROG' }, `${method}() should be refused while a request runs`)])
 
         const connection = tx._acquiredConnection
         // Fail before SQL Server receives the request, leaving the transaction open.
@@ -2537,11 +2537,11 @@ module.exports = (sql, driver) => {
 
         const pending = tx[method]()
         await Promise.all([
-          assert.rejects(pending, /transaction request failed/),
-          assert.rejects(tx.rollback(), { code: 'EREQINPROG' })
+          assert.rejects(pending, /transaction request failed/, `${method}() should fail with the error of its request`),
+          assert.rejects(tx.rollback(), { code: 'EREQINPROG' }, `rollback() should be refused while ${method}() runs`)
         ])
         const result = await pool.request().query('select @@trancount as depth')
-        assert.strictEqual(result.recordset[0].depth, 0)
+        assert.strictEqual(result.recordset[0].depth, 0, 'the next request should not run in the transaction that failed to end')
       } finally {
         await pool.close()
       }
