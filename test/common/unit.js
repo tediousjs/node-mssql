@@ -2418,6 +2418,7 @@ describe('connection string auth - tedious', () => {
 
     it('_abortReason is reset on begin', (done) => {
       const tx = new BaseTransaction({ connected: true })
+      tx._beginTransaction = callback => setImmediate(callback)
       tx._abortReason = new Error('old reason')
       tx._begin(undefined, (err) => {
         assert.ifError(err)
@@ -6735,7 +6736,82 @@ describe('pool sizes', () => {
   })
 })
 
-describe('transaction begin failures', () => {
+describe('a connection given back marked as failed', () => {
+  // a pool whose connections are plain objects, and which notes each close of each one; a
+  // close ends when `closed` is called for it
+  const stubbedPool = validate => {
+    const pool = new BasePool({ pool: { min: 0, max: 1 } })
+    pool.closes = new Map()
+    pool._poolCreate = () => Promise.resolve({ hasError: false })
+    pool._poolValidate = validate || (connection => !connection.hasError)
+    pool._poolDestroy = connection => {
+      pool.closes.set(connection, (pool.closes.get(connection) || 0) + 1)
+      return new Promise(resolve => { connection.closed = resolve })
+    }
+    return pool
+  }
+  const connect = async pool => {
+    const connecting = pool.connect()
+    // the pool closes the connection it makes to try the config before it is ready
+    while (!pool.closes.size) await new Promise(resolve => setImmediate(resolve))
+    pool.closes.keys().next().value.closed()
+    return connecting
+  }
+  const tick = () => new Promise(resolve => setImmediate(resolve))
+
+  it('should be closed when it is given back, once', async () => {
+    const pool = await connect(stubbedPool())
+    const connection = await pool.acquire({})
+    connection.hasError = true
+    pool.release(connection)
+    await tick()
+    assert.strictEqual(pool.closes.get(connection), 1, 'the connection should be closed when it is given back')
+
+    // the pool finds the connection failed when it next lends one, while it is still closing
+    const next = await pool.acquire({})
+    assert.notStrictEqual(next, connection, 'the pool should lend another connection')
+    connection.closed()
+    pool.release(next)
+    const closing = pool.close()
+    await tick()
+    next.closed()
+    await closing
+    assert.strictEqual(pool.closes.get(connection), 1, 'the connection should be closed once')
+  })
+
+  it('should not be lent out again while it is closing, even if the driver finds it valid', async () => {
+    const pool = await connect(stubbedPool(() => true))
+    const connection = await pool.acquire({})
+    connection.hasError = true
+    pool.release(connection)
+
+    const next = await pool.acquire({})
+    assert.notStrictEqual(next, connection, 'the pool should lend another connection')
+    connection.closed()
+    pool.release(next)
+    const closing = pool.close()
+    await tick()
+    next.closed()
+    await closing
+  })
+
+  it('should be lent out again, and not closed, when it is not marked as failed', async () => {
+    const pool = await connect(stubbedPool())
+    const connection = await pool.acquire({})
+    pool.release(connection)
+    await tick()
+    assert.strictEqual(pool.closes.get(connection), undefined, 'the connection should not be closed when it is given back')
+
+    assert.strictEqual(await pool.acquire({}), connection, 'the pool should lend the same connection again')
+    pool.release(connection)
+    const closing = pool.close()
+    await tick()
+    connection.closed()
+    await closing
+  })
+})
+
+describe('transaction failures', () => {
   const Module = require('node:module')
   const { EventEmitter } = require('node:events')
   const TransactionError = require('../../lib/error/transaction-error')
@@ -6764,26 +6840,121 @@ describe('transaction begin failures', () => {
   afterEach(handBackUnhandledErrors)
 
   const tick = () => new Promise(resolve => setImmediate(resolve))
+  // waits until `check` returns true
+  const until = async check => { while (!check()) await tick() }
+
+  // asks the transaction for its connection, as a request does
+  const acquire = (tx, request) => new Promise((resolve, reject) => {
+    tx.acquire(request, (err, connection) => err ? reject(err) : resolve(connection))
+  })
 
   describe('tedious', () => {
     const Transaction = require('../../lib/tedious/transaction')
 
-    // stands in for a tedious connection that begins transactions with `beginTransaction`
-    const connect = beginTransaction => Object.assign(new EventEmitter(), {
+    // stands in for a tedious connection that begins transactions with `beginTransaction`, and
+    // commits and rolls them back as given in `requests`
+    const connect = (beginTransaction, requests = {}) => Object.assign(new EventEmitter(), {
       // the TDS version tedious records from the login, which decides how a transaction name
       // is sent
       config: { options: { tdsVersion: '7_4' } },
-      closed: false,
-      close () { this.closed = true },
-      beginTransaction
-    })
-    const state = connection => ({ closed: connection.closed })
+      hasError: false,
+      beginTransaction,
+      commitTransaction (callback) { setImmediate(callback) },
+      rollbackTransaction (callback) { setImmediate(callback) }
+    }, requests)
+    const state = connection => ({ hasError: connection.hasError })
 
     // what tedious throws for an isolation level it does not know, before it sends anything
     const THROWS = () => { throw new RangeError('The value of "isolationLevel" is out of range. It must be >= 0 && <= 5. Received: 99') }
     // the request to begin goes out, and fails
     const TIMES_OUT = callback => setImmediate(callback, Object.assign(new Error('Timeout: Request failed to complete in 300ms'), { code: 'ETIMEOUT' }))
     const BEGINS = callback => setImmediate(callback)
+
+    it('should keep the connection until begin finishes', async () => {
+      let finish
+      const pool = lend(state, connect(callback => { finish = callback }))
+      const tx = new Transaction(pool)
+      const pending = tx.begin()
+      await assert.rejects(tx.begin(), { code: 'EALREADYBEGUN' }, 'begin() should be refused while begin() runs')
+      await assert.rejects(tx.rollback(), { code: 'EREQINPROG' }, 'rollback() should be refused while begin() runs')
+      finish()
+      await pending
+      assert.deepStrictEqual(pool.returned, [], 'the transaction should keep the connection once it has begun')
+    })
+
+    it('should refuse other calls with EREQINPROG while begin() waits for its connection', async () => {
+      let lendConnection
+      const pool = lend(state)
+      pool._acquire = () => {
+        pool.lent++
+        return new Promise(resolve => { lendConnection = resolve })
+      }
+      const tx = new Transaction(pool)
+      const pending = tx.begin()
+
+      await assert.rejects(tx.commit(), { code: 'EREQINPROG' }, 'commit() should be refused while begin() runs')
+      await assert.rejects(tx.rollback(), { code: 'EREQINPROG' }, 'rollback() should be refused while begin() runs')
+      await assert.rejects(acquire(tx, {}), { code: 'EREQINPROG' }, 'a request should be refused while begin() runs')
+
+      await until(() => lendConnection)
+      lendConnection(connect(BEGINS))
+      await pending
+      await tx.commit()
+      assert.deepStrictEqual(pool.returned, [{ hasError: false }], 'the connection should go back to the pool as it was once the transaction commits')
+    })
+
+    // the request to commit or roll back fails
+    const FAILS = callback => setImmediate(callback, Object.assign(new Error('Connection lost - read ECONNRESET'), { code: 'ESOCKET' }))
+
+    for (const method of ['commit', 'rollback']) {
+      it(`should give the connection back marked as failed when the request to ${method} fails`, async () => {
+        const connection = connect(BEGINS, { [`${method}Transaction`]: FAILS })
+        const pool = lend(state, connection, connect(BEGINS))
+        const tx = new Transaction(pool)
+        await tx.begin()
+
+        await assert.rejects(tx[method](), err => {
+          assert.ok(err instanceof TransactionError, `the rejection should be a TransactionError, got ${err.name}`)
+          assert.strictEqual(err.code, 'ESOCKET', 'the rejection should keep the code of the error tedious called back with')
+          return true
+        })
+        assert.deepStrictEqual(pool.returned, [{ hasError: true }], 'the connection should go back to the pool once, marked as failed')
+        assert.strictEqual(connection.listenerCount('rollbackTransaction'), 0, 'the transaction should stop listening to the connection')
+
+        await tx.begin()
+        assert.strictEqual(pool.lent, 2, 'the transaction should begin again on another connection')
+      })
+
+      it(`should give the connection back as it was when the request to ${method} succeeds`, async () => {
+        const connection = connect(BEGINS)
+        const pool = lend(state, connection)
+        const tx = new Transaction(pool)
+        await tx.begin()
+
+        await tx[method]()
+        assert.deepStrictEqual(pool.returned, [{ hasError: false }], 'the connection should go back to the pool once, as it was')
+        assert.strictEqual(connection.listenerCount('rollbackTransaction'), 0, 'the transaction should stop listening to the connection')
+      })
+
+      it(`should refuse other calls until the request to ${method} has its reply`, async () => {
+        let reply
+        const pool = lend(state, connect(BEGINS, { [`${method}Transaction`]: callback => { reply = callback } }))
+        const tx = new Transaction(pool)
+        await tx.begin()
+        const pending = tx[method]()
+        await until(() => reply)
+
+        await assert.rejects(tx.commit(), { code: 'EREQINPROG' }, `commit() should be refused while ${method}() runs`)
+        await assert.rejects(tx.rollback(), { code: 'EREQINPROG' }, `rollback() should be refused while ${method}() runs`)
+        await assert.rejects(tx.begin(), { code: 'EALREADYBEGUN' }, `begin() should be refused while ${method}() runs`)
+        await assert.rejects(acquire(tx, {}), { code: 'EREQINPROG' }, `a request should be refused while ${method}() runs`)
+        assert.deepStrictEqual(pool.returned, [], 'the transaction should keep the connection until the reply')
+
+        reply()
+        await pending
+        assert.deepStrictEqual(pool.returned, [{ hasError: false }], 'the connection should go back to the pool once, as it was')
+      })
+    }
 
     it('should give the connection back when tedious throws beginning the transaction', async () => {
       const connection = connect(THROWS)
@@ -6795,7 +6966,7 @@ describe('transaction begin failures', () => {
         assert.ok(err.originalError instanceof RangeError, 'the rejection should carry what tedious threw')
         return true
       })
-      assert.deepStrictEqual(pool.returned, [{ closed: false }], 'the connection should go back to the pool once, as it was')
+      assert.deepStrictEqual(pool.returned, [{ hasError: false }], 'the connection should go back to the pool once, as it was')
       assert.strictEqual(connection.listenerCount('rollbackTransaction'), 0, 'the transaction should stop listening to the connection')
 
       await tx.begin()
@@ -6830,7 +7001,7 @@ describe('transaction begin failures', () => {
       }
     })
 
-    it('should close the connection before giving it back when the request to begin fails', async () => {
+    it('should mark the connection as failed when the request to begin fails', async () => {
       const connection = connect(TIMES_OUT)
       const pool = lend(state, connection, connect(BEGINS))
       const tx = new Transaction(pool)
@@ -6841,14 +7012,14 @@ describe('transaction begin failures', () => {
         assert.strictEqual(err.originalError.message, 'Timeout: Request failed to complete in 300ms', 'the rejection should carry the error tedious called back with')
         return true
       })
-      assert.deepStrictEqual(pool.returned, [{ closed: true }], 'the connection should be closed when it goes back to the pool')
+      assert.deepStrictEqual(pool.returned, [{ hasError: true }], 'the connection should be marked as failed')
       assert.strictEqual(connection.listenerCount('rollbackTransaction'), 0, 'the transaction should stop listening to the connection')
 
       await tx.begin()
       assert.strictEqual(pool.lent, 2, 'the transaction should begin again on another connection')
     })
 
-    for (const [failure, beginTransaction, closed] of [['throws', THROWS, false], ['calls back with an error', TIMES_OUT, true]]) {
+    for (const [failure, beginTransaction, hasError] of [['throws', THROWS, false], ['calls back with an error', TIMES_OUT, true]]) {
       it(`should call the begin() callback once when tedious ${failure}`, done => {
         const pool = lend(state, connect(beginTransaction))
         const calls = []
@@ -6858,7 +7029,7 @@ describe('transaction begin failures', () => {
             try {
               assert.strictEqual(calls.length, 1, 'the callback should be called once')
               assert.ok(calls[0] instanceof TransactionError, 'the callback should be given a TransactionError')
-              assert.deepStrictEqual(pool.returned, [{ closed }], 'the connection should be back in the pool by the time of the callback')
+              assert.deepStrictEqual(pool.returned, [{ hasError }], 'the connection should be back in the pool by the time of the callback')
               done()
             } catch (err) {
               done(err)
@@ -6991,6 +7162,55 @@ describe('transaction begin failures', () => {
       })
     }
 
+    // plays each query on the connection with the next of `plays`
+    const inTurn = (...plays) => notify => plays.shift()(notify)
+
+    for (const method of ['commit', 'rollback']) {
+      it(`should leave the pool to close the connection when the query to ${method} fails`, async () => {
+        const pool = lend(state, connect(inTurn(BEGINS, TIMES_OUT)), connect(BEGINS))
+        const tx = new Transaction(pool)
+        await tx.begin()
+
+        const pending = tx[method]()
+        await assert.rejects(tx.rollback(), { code: 'EREQINPROG' }, `rollback() should be refused while ${method}() runs`)
+        await assert.rejects(pending, err => {
+          assert.ok(err instanceof TransactionError, `the rejection should be a TransactionError, got ${err.name}`)
+          assert.ok(err.originalError instanceof RequestError, 'the rejection should carry the error the query failed with')
+          assert.strictEqual(err.code, 'ETIMEOUT', 'the rejection should have the code of a timeout, as on tedious')
+          return true
+        })
+        assert.deepStrictEqual(pool.returned, [{ hasError: true }], 'the connection should go back to the pool once, marked as failed')
+
+        // the query that begins it again borrows the connection from the transaction too
+        await tx.begin()
+        assert.strictEqual(pool.lent, 2, 'the transaction should begin again on another connection')
+      })
+
+      it(`should leave the pool to close the connection when msnodesqlv8 throws running the query to ${method}`, async () => {
+        let queries = 0
+        const connection = Object.assign(connect(BEGINS), {
+          queryRaw () {
+            // msnodesqlv8 throws, rather than calls back, for a query on a connection it has closed
+            if (++queries === 2) throw new Error('[msnodesqlv8] Connection is closed.')
+            return connect(BEGINS).queryRaw()
+          }
+        })
+        const pool = lend(state, connection, connect(BEGINS))
+        const tx = new Transaction(pool)
+        await tx.begin()
+
+        await assert.rejects(tx[method](), err => {
+          assert.ok(err instanceof TransactionError, `the rejection should be a TransactionError, got ${err.name}`)
+          assert.match(err.message, /Connection is closed/, 'the rejection should say why the query failed')
+          return true
+        })
+        assert.deepStrictEqual(pool.returned, [{ hasError: true }], 'the connection should go back to the pool once, marked as failed')
+
+        await tx.begin()
+        assert.strictEqual(pool.lent, 2, 'the transaction should begin again on another connection')
+      })
+    }
+
     it('should give requests the request timeout of the transaction, and keep the pool one for begin and commit', async () => {
       const Request = require('../../lib/msnodesqlv8/request')
       const timeouts = []
@@ -7028,6 +7248,8 @@ describe('a transaction the server rolls back (tedious)', () => {
   before(() => { sql.Promise = Promise })
 
   const tick = () => new Promise(resolve => setImmediate(resolve))
+  // waits until `check` returns true
+  const until = async check => { while (!check()) await tick() }
 
   // stands in for a tedious connection that begins transactions, and notes each request sent
   // on it, which then fails
@@ -7154,6 +7376,37 @@ describe('a transaction the server rolls back (tedious)', () => {
       await tx.begin()
       const [lent] = await acquire(tx, tx.request())
       assert.strictEqual(lent, second, 'the transaction should lend the connection it has begun again on')
+    })
+  }
+
+  for (const [method, reply, discarded, events] of [
+    // the server has rolled the transaction back, so there is nothing for it to commit
+    ['commit', new Error('The COMMIT TRANSACTION request has no corresponding BEGIN TRANSACTION.'), true, [true]],
+    ['rollback', undefined, undefined, [false]]
+  ]) {
+    it(`should keep the connection until the request to ${method} has its reply when the server rolls the transaction back`, async () => {
+      const connection = connect()
+      let callback
+      connection[`${method}Transaction`] = cb => { callback = cb }
+      const pool = lend(connection)
+      const tx = new Transaction(pool)
+      const emitted = []
+      tx.on('rollback', aborted => emitted.push(aborted))
+      await tx.begin()
+      const pending = tx[method]()
+      await until(() => callback)
+
+      connection.emit('rollbackTransaction')
+      await tick()
+      assert.strictEqual(tx._acquiredConnection, connection, 'the transaction should keep the connection until the reply')
+      assert.deepStrictEqual(pool.returned, [], 'the connection should not go back to the pool before the reply')
+
+      callback(reply)
+      if (reply) await assert.rejects(pending, { name: 'TransactionError' }, `${method}() should fail with the error of the reply`)
+      else await pending
+      assert.deepStrictEqual(pool.returned, [connection], 'the connection should go back to the pool once, after the reply')
+      assert.strictEqual(connection.hasError, discarded, discarded ? 'the connection should be marked as failed' : 'the connection should not be marked as failed')
+      assert.deepStrictEqual(emitted, events, 'the transaction should emit rollback once, saying whether the server rolled it back')
     })
   }
 

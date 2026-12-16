@@ -156,6 +156,9 @@ describe('tedious', () => {
     it('transaction with synchronous error', done => TESTS['transaction with synchronous error'](done))
     it('gives the connection back when a transaction fails to begin', done => TESTS['gives the connection back when a transaction fails to begin'](config(), done))
     it('closes the connection when the request to begin a transaction times out', done => TESTS['closes the connection when the request to begin a transaction times out'](config(), done))
+    for (const method of ['commit', 'rollback']) {
+      it(`discards the connection after a failed ${method}`, () => TESTS['discards the connection after a failed transaction request'](method, config()))
+    }
     it('transaction name is stored as given', done => TESTS['transaction name is stored as given'](config(), done))
     it('cancel request', done => TESTS['cancel request'](done, /Canceled./))
     it('cancel a running request', done => TESTS['cancel a running request'](true, done))
