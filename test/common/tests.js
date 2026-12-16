@@ -2511,6 +2511,42 @@ module.exports = (sql, driver) => {
       })
     },
 
+    async 'discards the connection after a failed transaction request' (method, config) {
+      const pool = await new sql.ConnectionPool({
+        ...config,
+        pool: { min: 1, max: 1 }
+      }).connect()
+      try {
+        const tx = pool.transaction()
+        await tx.begin()
+        const query = tx.request().query('select 1')
+        await Promise.all([query, assert.rejects(tx[method](), { code: 'EREQINPROG' })])
+
+        const connection = tx._acquiredConnection
+        // Fail before SQL Server receives the request, leaving the transaction open.
+        const failure = new Error('transaction request failed')
+        if (driver === 'tedious') {
+          connection[method + 'Transaction'] = callback => setImmediate(callback, failure)
+        } else {
+          const queryRaw = connection.queryRaw
+          connection.queryRaw = () => {
+            connection.queryRaw = queryRaw
+            throw failure
+          }
+        }
+
+        const pending = tx[method]()
+        await Promise.all([
+          assert.rejects(pending, /transaction request failed/),
+          assert.rejects(tx.rollback(), { code: 'EREQINPROG' })
+        ])
+        const result = await pool.request().query('select @@trancount as depth')
+        assert.strictEqual(result.recordset[0].depth, 0)
+      } finally {
+        await pool.close()
+      }
+    },
+
     'closes the connection when the request to begin a transaction times out' (config, done) {
       // what the server sends is held back once `delay` is set, so the server has begun the
       // transaction by the time the client gives up waiting to hear that it has

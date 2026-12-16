@@ -2418,6 +2418,7 @@ describe('connection string auth - tedious', () => {
 
     it('_abortReason is reset on begin', (done) => {
       const tx = new BaseTransaction({ connected: true })
+      tx._beginTransaction = callback => setImmediate(callback)
       tx._abortReason = new Error('old reason')
       tx._begin(undefined, (err) => {
         assert.ifError(err)
@@ -6735,7 +6736,7 @@ describe('pool sizes', () => {
   })
 })
 
-describe('transaction begin failures', () => {
+describe('transaction failures', () => {
   const Module = require('node:module')
   const { EventEmitter } = require('node:events')
   const TransactionError = require('../../lib/error/transaction-error')
@@ -6773,17 +6774,28 @@ describe('transaction begin failures', () => {
       // the TDS version tedious records from the login, which decides how a transaction name
       // is sent
       config: { options: { tdsVersion: '7_4' } },
-      closed: false,
-      close () { this.closed = true },
+      hasError: false,
       beginTransaction
     })
-    const state = connection => ({ closed: connection.closed })
+    const state = connection => ({ hasError: connection.hasError })
 
     // what tedious throws for an isolation level it does not know, before it sends anything
     const THROWS = () => { throw new RangeError('The value of "isolationLevel" is out of range. It must be >= 0 && <= 5. Received: 99') }
     // the request to begin goes out, and fails
     const TIMES_OUT = callback => setImmediate(callback, Object.assign(new Error('Timeout: Request failed to complete in 300ms'), { code: 'ETIMEOUT' }))
     const BEGINS = callback => setImmediate(callback)
+
+    it('should keep the connection until begin finishes', async () => {
+      let finish
+      const pool = lend(state, connect(callback => { finish = callback }))
+      const tx = new Transaction(pool)
+      const pending = tx.begin()
+      await assert.rejects(tx.begin(), { code: 'EALREADYBEGUN' })
+      await assert.rejects(tx.rollback(), { code: 'EREQINPROG' })
+      finish()
+      await pending
+      assert.deepStrictEqual(pool.returned, [])
+    })
 
     it('should give the connection back when tedious throws beginning the transaction', async () => {
       const connection = connect(THROWS)
@@ -6795,7 +6807,7 @@ describe('transaction begin failures', () => {
         assert.ok(err.originalError instanceof RangeError, 'the rejection should carry what tedious threw')
         return true
       })
-      assert.deepStrictEqual(pool.returned, [{ closed: false }], 'the connection should go back to the pool once, as it was')
+      assert.deepStrictEqual(pool.returned, [{ hasError: false }], 'the connection should go back to the pool once, as it was')
       assert.strictEqual(connection.listenerCount('rollbackTransaction'), 0, 'the transaction should stop listening to the connection')
 
       await tx.begin()
@@ -6830,7 +6842,7 @@ describe('transaction begin failures', () => {
       }
     })
 
-    it('should close the connection before giving it back when the request to begin fails', async () => {
+    it('should mark the connection as failed when the request to begin fails', async () => {
       const connection = connect(TIMES_OUT)
       const pool = lend(state, connection, connect(BEGINS))
       const tx = new Transaction(pool)
@@ -6841,14 +6853,14 @@ describe('transaction begin failures', () => {
         assert.strictEqual(err.originalError.message, 'Timeout: Request failed to complete in 300ms', 'the rejection should carry the error tedious called back with')
         return true
       })
-      assert.deepStrictEqual(pool.returned, [{ closed: true }], 'the connection should be closed when it goes back to the pool')
+      assert.deepStrictEqual(pool.returned, [{ hasError: true }], 'the connection should be marked as failed')
       assert.strictEqual(connection.listenerCount('rollbackTransaction'), 0, 'the transaction should stop listening to the connection')
 
       await tx.begin()
       assert.strictEqual(pool.lent, 2, 'the transaction should begin again on another connection')
     })
 
-    for (const [failure, beginTransaction, closed] of [['throws', THROWS, false], ['calls back with an error', TIMES_OUT, true]]) {
+    for (const [failure, beginTransaction, hasError] of [['throws', THROWS, false], ['calls back with an error', TIMES_OUT, true]]) {
       it(`should call the begin() callback once when tedious ${failure}`, done => {
         const pool = lend(state, connect(beginTransaction))
         const calls = []
@@ -6858,7 +6870,7 @@ describe('transaction begin failures', () => {
             try {
               assert.strictEqual(calls.length, 1, 'the callback should be called once')
               assert.ok(calls[0] instanceof TransactionError, 'the callback should be given a TransactionError')
-              assert.deepStrictEqual(pool.returned, [{ closed }], 'the connection should be back in the pool by the time of the callback')
+              assert.deepStrictEqual(pool.returned, [{ hasError }], 'the connection should be back in the pool by the time of the callback')
               done()
             } catch (err) {
               done(err)

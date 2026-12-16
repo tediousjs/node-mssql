@@ -1464,6 +1464,8 @@ __Errors__
 - ENOTBEGUN (`TransactionError`) - Transaction has not begun.
 - EREQINPROG (`TransactionError`) - Can't commit transaction. There is a request in progress.
 
+If the driver reports an error for a commit or rollback request, the pool discards the connection. The server may have committed before the reply was lost. Check the outcome before retrying a write.
+
 ---------------------------------------
 
 ### rollback ([callback])
@@ -1490,6 +1492,8 @@ transaction.begin(err => {
 __Errors__
 - ENOTBEGUN (`TransactionError`) - Transaction has not begun.
 - EREQINPROG (`TransactionError`) - Can't rollback transaction. There is a request in progress.
+
+See [commit](#commit-callback) for how the pool handles a failed rollback request.
 
 ## Prepared Statement
 
