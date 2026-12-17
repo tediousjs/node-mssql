@@ -8703,11 +8703,11 @@ describe('datatypes.cast Date formatting', () => {
 
   it('should handle scale options, missing options, and trailing zeros cleanly', () => {
     // Plain Date values keep at most 3 fractional digits so legacy datetime / smalldatetime accept them
-    assert.strictEqual(cast(utcDate('2026-01-01T00:00:00.000Z'), sql.TYPES.DateTime, {}), "N'2026-01-01 00:00:00'")
+    assert.strictEqual(cast(utcDate('2026-01-01T00:00:00.000Z'), sql.TYPES.DateTime, {}), "N'2026-01-01T00:00:00'")
     assert.strictEqual(cast(utcDate('2026-01-01T00:00:00.000Z', 0), sql.TYPES.DateTime2, { scale: 7 }), "N'2026-01-01 00:00:00'")
-    assert.strictEqual(cast(utcDate('2026-01-01T00:00:00.100Z'), sql.TYPES.DateTime, {}), "N'2026-01-01 00:00:00.1'")
-    assert.strictEqual(cast(utcDate('2026-01-01T00:00:00.005Z'), sql.TYPES.DateTime, {}), "N'2026-01-01 00:00:00.005'")
-    assert.strictEqual(cast(utcDate('2026-01-01T00:00:00.123Z'), sql.TYPES.DateTime, {}), "N'2026-01-01 00:00:00.123'")
+    assert.strictEqual(cast(utcDate('2026-01-01T00:00:00.100Z'), sql.TYPES.DateTime, {}), "N'2026-01-01T00:00:00.1'")
+    assert.strictEqual(cast(utcDate('2026-01-01T00:00:00.005Z'), sql.TYPES.DateTime, {}), "N'2026-01-01T00:00:00.005'")
+    assert.strictEqual(cast(utcDate('2026-01-01T00:00:00.123Z'), sql.TYPES.DateTime, {}), "N'2026-01-01T00:00:00.123'")
 
     // Explicit scale 0 omits fractional part and dot, and rounds the fraction into the seconds
     assert.strictEqual(cast(utcDate('2026-01-01T00:00:00.999Z', 0.0009999), sql.TYPES.DateTime2, { scale: 0 }), "N'2026-01-01 00:00:01'")
@@ -8759,6 +8759,12 @@ describe('datatypes.cast Date formatting', () => {
     assert.strictEqual(backwardYear.nanosecondDelta, -0.0005)
   })
 
+  it('should write datetime and smalldatetime in the ISO 8601 form, which every DATEFORMAT reads in the same way', () => {
+    const value = utcDate('2026-01-02T10:00:00.123Z')
+    assert.strictEqual(cast(value, sql.TYPES.DateTime, {}), "N'2026-01-02T10:00:00.123'", 'a dmy session should read the datetime as 2 January, not 1 February')
+    assert.strictEqual(cast(value, sql.TYPES.SmallDateTime, {}), "N'2026-01-02T10:00:00'", 'a dmy session should read the smalldatetime as 2 January, not 1 February')
+  })
+
   it('should ignore non-finite or non-numeric nanosecondDelta', () => {
     for (const badDelta of [NaN, Infinity, -Infinity, 'abc']) {
       assert.strictEqual(
@@ -8803,7 +8809,7 @@ describe('datatypes.cast Date formatting', () => {
       "@d1 = N'2026-01-01 00:00:00.0000001'",
       "@d2 = N'2026-01-01 00:00:00.0012532'",
       "@d3 = N'2026-01-01 00:00:01'",
-      "@d4 = N'2026-01-01 00:00:00.123'",
+      "@d4 = N'2026-01-01T00:00:00.123'",
       "@d5 = N'0500-06-15 12:00:00'"
     ]) {
       assert.ok(batches[0].includes(assign), `the batch should contain ${assign}, got: ${batches[0]}`)
@@ -8862,8 +8868,8 @@ describe('tedious batch() Date parameters match query()', () => {
     assert.strictEqual(cast(noon, sql.TYPES.DateTime2, { scale: 0, useUTC: false }), "N'2026-01-01 12:00:00'")
     assert.strictEqual(cast(noon, sql.TYPES.DateTime2, { scale: 0, useUTC: true }), "N'2026-01-01 17:00:00'")
     assert.strictEqual(cast(noon, sql.TYPES.DateTime2, { scale: 0 }), "N'2026-01-01 17:00:00'", 'useUTC should default to true as in tedious')
-    assert.strictEqual(cast(noon, sql.TYPES.DateTime, { useUTC: false }), "N'2026-01-01 12:00:00'")
-    assert.strictEqual(cast(noon, sql.TYPES.SmallDateTime, { useUTC: false }), "N'2026-01-01 12:00:00'")
+    assert.strictEqual(cast(noon, sql.TYPES.DateTime, { useUTC: false }), "N'2026-01-01T12:00:00'")
+    assert.strictEqual(cast(noon, sql.TYPES.SmallDateTime, { useUTC: false }), "N'2026-01-01T12:00:00'")
     assert.strictEqual(cast(noon, sql.TYPES.Time, { scale: 0, useUTC: false }), "N'2026-01-01 12:00:00'")
 
     const lateEvening = at('2026-01-02T03:30:00Z')
@@ -8893,9 +8899,9 @@ describe('tedious batch() Date parameters match query()', () => {
 
   it('should keep at most 3 fractional digits for datetime and drop the seconds of smalldatetime', () => {
     const value = at('2026-01-01T10:00:45.123Z', 0.0004567)
-    assert.strictEqual(cast(value, sql.TYPES.DateTime, {}), "N'2026-01-01 10:00:45.123'", 'datetime should ignore nanosecondDelta as tedious does')
-    assert.strictEqual(cast(at('2026-01-01T23:59:59.999Z'), sql.TYPES.DateTime, {}), "N'2026-01-01 23:59:59.999'", 'the server should round datetime to 1/300 second as tedious does')
-    assert.strictEqual(cast(value, sql.TYPES.SmallDateTime, {}), "N'2026-01-01 10:00:00'", 'smalldatetime should drop the seconds as tedious does')
+    assert.strictEqual(cast(value, sql.TYPES.DateTime, {}), "N'2026-01-01T10:00:45.123'", 'datetime should ignore nanosecondDelta as tedious does')
+    assert.strictEqual(cast(at('2026-01-01T23:59:59.999Z'), sql.TYPES.DateTime, {}), "N'2026-01-01T23:59:59.999'", 'the server should round datetime to 1/300 second as tedious does')
+    assert.strictEqual(cast(value, sql.TYPES.SmallDateTime, {}), "N'2026-01-01T10:00:00'", 'smalldatetime should drop the seconds as tedious does')
   })
 
   it('should write only the date for date, so the time cannot move it to another day', () => {

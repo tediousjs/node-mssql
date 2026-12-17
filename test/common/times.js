@@ -295,6 +295,48 @@ module.exports = (sql, driver) => {
           }
         }
       }).then(() => finish(), finish)
+    },
+
+    // The server reads some date and time literals in the order that the DATEFORMAT of the
+    // session gives. A dmy session must still store 2 January, as query() does.
+    'dates as batch parameters with a dmy DATEFORMAT' (done) {
+      const cases = [
+        ['datetime', sql.DateTime, new Date('2026-01-02T10:00:00.123Z'), '2026-01-02 10:00:00.123'],
+        ['dayAbove12', sql.DateTime, new Date('2026-01-13T10:00:00.000Z'), '2026-01-13 10:00:00.000'],
+        ['smalldatetime', sql.SmallDateTime, new Date('2026-01-02T10:00:00.000Z'), '2026-01-02 10:00:00.000'],
+        ['datetime2', sql.DateTime2(3), new Date('2026-01-02T10:00:00.123Z'), '2026-01-02 10:00:00.123'],
+        ['date', sql.Date, new Date('2026-01-02T10:00:00.000Z'), '2026-01-02']
+      ]
+      const select = `select ${cases.map(([name]) => `convert(nvarchar(40), @${name}, 121) as ${name}`).join(', ')}`
+
+      // SET DATEFORMAT lasts for the session, so the transaction keeps every request on one
+      // connection, and the setting is put back before the connection goes back to the pool
+      const tx = new sql.Transaction()
+      const run = mode => {
+        const req = new sql.Request(tx)
+        for (const [name, type, value] of cases) req.input(name, type, value)
+        return req[mode](select).then(result => result.recordset[0])
+      }
+
+      const test = async () => {
+        await tx.begin()
+        const session = await new sql.Request(tx).query('select date_format from sys.dm_exec_sessions where session_id = @@spid')
+        const dateFormat = session.recordset[0].date_format
+        assert.match(dateFormat, /^[dmy]{3}$/, 'the session should report its DATEFORMAT')
+        try {
+          await new sql.Request(tx).batch('set dateformat dmy')
+          const [query, batch] = [await run('query'), await run('batch')]
+          for (const [name, , , expected] of cases) {
+            assert.strictEqual(batch[name], query[name], `@${name} should reach the server through batch() as it does through query()`)
+            assert.strictEqual(batch[name], expected, `@${name} should reach the server as ${expected}`)
+          }
+        } finally {
+          await new sql.Request(tx).batch(`set dateformat ${dateFormat}`)
+          await tx.rollback()
+        }
+      }
+
+      test().then(() => done(), done)
     }
   }
 }
