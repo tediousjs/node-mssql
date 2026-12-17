@@ -8881,10 +8881,18 @@ describe('tedious batch() Date parameters match query()', () => {
     assert.strictEqual(cast(local, sql.TYPES.DateTime2, { scale: 0, useUTC: false }), "N'0050-06-15 08:30:00'", 'a local year below 100 should not become 19xx')
   })
 
-  it('should write a datetimeoffset in UTC whatever useUTC is, as tedious does', () => {
-    const value = at('2026-06-01T10:00:00.123Z')
-    assert.strictEqual(cast(value, sql.TYPES.DateTimeOffset, { scale: 7, useUTC: false }), "N'2026-06-01 10:00:00.123'")
-    assert.strictEqual(cast(value, sql.TYPES.DateTimeOffset, { scale: 7, useUTC: true }), "N'2026-06-01 10:00:00.123'")
+  it('should write a datetimeoffset with the local offset whatever useUTC is, as tedious does', () => {
+    const summer = at('2026-06-01T10:00:00.123Z')
+    assert.strictEqual(cast(summer, sql.TYPES.DateTimeOffset, { scale: 7, useUTC: false }), "N'2026-06-01 06:00:00.123 -04:00'")
+    assert.strictEqual(cast(summer, sql.TYPES.DateTimeOffset, { scale: 7, useUTC: true }), "N'2026-06-01 06:00:00.123 -04:00'")
+    assert.strictEqual(cast(at('2026-01-01T03:00:00Z'), sql.TYPES.DateTimeOffset, { scale: 0 }), "N'2025-12-31 22:00:00 -05:00'", 'the offset should be the one at that instant')
+
+    process.env.TZ = 'Asia/Kolkata'
+    try {
+      assert.strictEqual(cast(summer, sql.TYPES.DateTimeOffset, { scale: 3 }), "N'2026-06-01 15:30:00.123 +05:30'", 'an offset east of UTC should have a + sign and its minutes')
+    } finally {
+      process.env.TZ = 'America/New_York'
+    }
   })
 
   it('should round the fraction to the declared scale', () => {
@@ -8892,7 +8900,7 @@ describe('tedious batch() Date parameters match query()', () => {
     assert.strictEqual(cast(at('2026-01-01T00:00:00.900Z'), sql.TYPES.DateTime2, { scale: 0 }), "N'2026-01-01 00:00:01'")
     assert.strictEqual(cast(at('2026-01-01T00:00:00.400Z'), sql.TYPES.DateTime2, { scale: 0 }), "N'2026-01-01 00:00:00'")
     assert.strictEqual(cast(at('2026-01-01T00:00:00.000Z', 0.0005), sql.TYPES.DateTime2, { scale: 3 }), "N'2026-01-01 00:00:00.001'", 'a half step should round up as Math.round does in tedious')
-    assert.strictEqual(cast(at('2026-01-01T00:00:00.123Z', 0.00045), sql.TYPES.DateTimeOffset, { scale: 4 }), "N'2026-01-01 00:00:00.1235'")
+    assert.strictEqual(cast(at('2026-01-01T00:00:00.123Z', 0.00045), sql.TYPES.DateTimeOffset, { scale: 4 }), "N'2025-12-31 19:00:00.1235 -05:00'")
     assert.strictEqual(cast(at('2026-01-01T10:00:00.600Z'), sql.TYPES.Time, { scale: 0 }), "N'2026-01-01 10:00:01'")
     assert.strictEqual(cast(at('2026-12-31T23:59:59.500Z'), sql.TYPES.DateTime2, { scale: 0 }), "N'2027-01-01 00:00:00'", 'rounding should carry into the next year')
   })
