@@ -8,6 +8,7 @@ const { Readable, Writable } = require('node:stream')
 const udt = require('../../lib/udt')
 const { assertSafeProcedureName } = require('../../lib/utils')
 const { cast, declare } = require('../../lib/datatypes')
+const useTimeZone = require('./time-zone')
 const BasePool = require('../../lib/base/connection-pool')
 const ConnectionPool = require('../../lib/tedious/connection-pool')
 
@@ -8810,21 +8811,15 @@ describe('tedious batch() Date parameters match query()', () => {
   }
 
   // The local fields only differ from the UTC fields away from UTC. New York is west of UTC.
-  const savedTZ = process.env.TZ
+  let restoreTimeZone
   before(function () {
-    process.env.TZ = 'America/New_York'
+    restoreTimeZone = useTimeZone('America/New_York')
     if (new Date(Date.UTC(2026, 0, 1)).getTimezoneOffset() !== 300) {
       this.skip()
     }
   })
 
-  after(() => {
-    if (savedTZ === undefined) {
-      delete process.env.TZ
-    } else {
-      process.env.TZ = savedTZ
-    }
-  })
+  after(() => restoreTimeZone())
 
   it('should write the local date and time when useUTC is false', () => {
     const noon = new Date(2026, 0, 1, 12)
@@ -8881,5 +8876,22 @@ describe('tedious batch() Date parameters match query()', () => {
 
     const local = await batchText(false, [['noon', sql.DateTime2(0), noon]])
     assert.ok(local.includes("@noon = N'2026-01-01 12:00:00'"), `the batch should use local fields, got: ${local}`)
+  })
+})
+
+describe('useTimeZone() test helper', () => {
+  const offsets = () => [Date.UTC(2026, 0, 1), Date.UTC(2026, 6, 1)].map(time => new Date(time).getTimezoneOffset())
+
+  it('should put back the time zone and TZ that were in use', () => {
+    const savedTZ = process.env.TZ
+    const savedOffsets = offsets()
+
+    // Kolkata has no daylight saving time and is not UTC, so its offsets differ from the
+    // ones of most zones; New York is the other choice for a process that is in Kolkata
+    const restore = useTimeZone(savedOffsets[0] === -330 ? 'America/New_York' : 'Asia/Kolkata')
+    restore()
+
+    assert.deepStrictEqual(offsets(), savedOffsets, 'the offsets should be the ones in use before')
+    assert.strictEqual(process.env.TZ, savedTZ, 'TZ should have its value from before')
   })
 })

@@ -1,6 +1,7 @@
 'use strict'
 
 const assert = require('node:assert')
+const useTimeZone = require('./time-zone')
 
 module.exports = (sql, driver) => {
   return {
@@ -244,14 +245,9 @@ module.exports = (sql, driver) => {
     'dates as batch parameters' (utc, done) {
       // The local fields differ from the UTC fields only away from UTC, so the test moves to
       // New York (west of UTC) to check useUTC: false where the tests run in UTC too.
-      const savedTZ = process.env.TZ
-      process.env.TZ = 'America/New_York'
+      const restoreTimeZone = useTimeZone('America/New_York')
       const finish = err => {
-        if (savedTZ === undefined) {
-          delete process.env.TZ
-        } else {
-          process.env.TZ = savedTZ
-        }
+        restoreTimeZone()
         done(err)
       }
 
