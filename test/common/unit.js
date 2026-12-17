@@ -772,6 +772,8 @@ describe('batch output parameters (tedious)', () => {
 
   const batchRequest = () => {
     const connection = new EventEmitter()
+    // tedious keeps the resolved connection options here, and batch() reads useUTC from them
+    connection.config = { options: { useUTC: true } }
     connection.execSqlBatch = req => {
       const send = (names, values, more) => {
         const columns = names.map(colName => ({ colName, type: tds.TYPES.Int, dataLength: 4, flags: 0 }))
@@ -826,6 +828,8 @@ describe('batch results and output parameters (tedious)', () => {
   // a batch request with the output parameters `total` and `other`, whose batch gives `results`
   const batchRequest = (...results) => {
     const connection = new EventEmitter()
+    // tedious keeps the resolved connection options here, and batch() reads useUTC from them
+    connection.config = { options: { useUTC: true } }
     connection.execSqlBatch = req => {
       results.forEach(([names, values], index) => {
         const columns = names.map(colName => ({ colName, type: tds.TYPES.Int, dataLength: 4, flags: 0 }))
