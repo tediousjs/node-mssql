@@ -733,6 +733,17 @@ module.exports = (sql, driver) => {
         .then(() => done(), done)
     },
 
+    'query with output parameters and a comment at the end of the command' (mode, done) {
+      const req = new TestRequest()
+      req.input('in', sql.Int, 4)
+      req.output('total', sql.Int)
+      req[mode]('select @in as a; set @total = @in + 1 -- note').then(result => {
+        assert.deepStrictEqual(result.recordsets, [[{ a: 4 }]], 'the result of the command should be kept')
+        assert.deepStrictEqual(result.output, { total: 5 }, 'the comment should not hide the output parameter')
+        done()
+      }).catch(done)
+    },
+
     'query with duplicate parameters throws' (done) {
       const req = new TestRequest()
       try {
