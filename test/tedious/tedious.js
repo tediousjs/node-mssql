@@ -295,6 +295,7 @@ describe('tedious', () => {
     it('datetimeoffset as parameter', done => TIMES['datetimeoffset as parameter'](false, done))
     it('smalldatetime', done => TIMES.smalldatetime(false, done))
     it('smalldatetime as parameter', done => TIMES['smalldatetime as parameter'](false, done))
+    it('dates as batch parameters', done => TIMES['dates as batch parameters'](false, done))
 
     return after(done => sql.close(done))
   })
@@ -318,7 +319,7 @@ describe('tedious', () => {
     it('datetimeoffset as parameter', done => TIMES['datetimeoffset as parameter'](true, done))
     it('smalldatetime', done => TIMES.smalldatetime(true, done))
     it('smalldatetime as parameter', done => TIMES['smalldatetime as parameter'](true, done))
-    it('dates as batch parameters', done => TIMES['dates as batch parameters'](done))
+    it('dates as batch parameters', done => TIMES['dates as batch parameters'](true, done))
 
     after(done => sql.close(done))
   })
