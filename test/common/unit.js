@@ -825,12 +825,17 @@ describe('batch results and output parameters (tedious)', () => {
   // each result is its column names and the values of its one row
   const OUTPUT = [['___return___', 'total', 'other'], [1, 5, null]]
 
+  // the SQL text of each batch that the last request made sent
+  let sent
+
   // a batch request with the output parameters `total` and `other`, whose batch gives `results`
   const batchRequest = (...results) => {
+    sent = []
     const connection = new EventEmitter()
     // tedious keeps the resolved connection options here, and batch() reads useUTC from them
     connection.config = { options: { useUTC: true } }
     connection.execSqlBatch = req => {
+      sent.push(req.sqlTextOrProcedure)
       results.forEach(([names, values], index) => {
         const columns = names.map(colName => ({ colName, type: tds.TYPES.Int, dataLength: 4, flags: 0 }))
         req.emit('columnMetadata', columns)
@@ -875,6 +880,18 @@ describe('batch results and output parameters (tedious)', () => {
     const result = await request.batch('select 1 as [___return___], 8 as total, 9 as other; set @total = 5')
     assert.deepStrictEqual(result.recordsets, [[{ ___return___: 1, total: 8, other: 9 }]], 'the result of the batch should be kept')
     assert.deepStrictEqual(result.output, { total: 5, other: null }, 'the output parameters should come from the last result')
+  })
+
+  it('should select the output parameters on a new line, so that a comment at the end of the batch does not hide them', async () => {
+    const request = batchRequest([['a'], [4]], OUTPUT)
+    request.input('in', sql.Int, 4)
+    const result = await request.batch('select @in as a; set @total = @in + 1 -- note')
+    assert.deepStrictEqual(sent, [
+      'declare @total int, @other int, @in int;select @total = null, @other = null, @in = 4;' +
+      'select @in as a; set @total = @in + 1 -- note\n;select 1 as [___return___], @total as [total], @other as [other]'
+    ], 'the batch should follow the declarations, and a new line should end it before the SELECT of the output parameters')
+    assert.deepStrictEqual(result.recordsets, [[{ a: 4 }]], 'the result of the batch should be kept')
+    assert.deepStrictEqual(result.output, { total: 5, other: null }, 'the output parameters should be reported')
   })
 })
 
@@ -3661,9 +3678,28 @@ describe('msnodesqlv8 query events', () => {
         return queryRaw.call(this, options, ...rest)
       }
       await request.query('set @total = 5')
-      assert.ok(sent[0].endsWith(";set @total = 5;select 1 as '___return___',@total as 'total',@other as 'other';"),
+      assert.ok(sent[0].endsWith(";set @total = 5\n;select 1 as '___return___',@total as 'total',@other as 'other';"),
         `the output parameters should be selected by name after the marker, got ${sent[0]}`)
     })
+
+    for (const method of ['query', 'batch']) {
+      it(`should select the output parameters on a new line, so that a comment at the end of the command given to ${method}() does not hide them`, async () => {
+        const { request, connection } = outputRequest(OUTPUT)
+        request.input('in', sql.Int, 4)
+        const sent = []
+        const { queryRaw } = connection
+        connection.queryRaw = function (options, params, ...rest) {
+          sent.push([options.query_str, params])
+          return queryRaw.call(this, options, params, ...rest)
+        }
+        const result = await request[method]('set @total = @in + 1 -- note')
+        assert.deepStrictEqual(sent, [[
+          "declare @total int,@other int,@in int;set @in=?;set @total = @in + 1 -- note\n;select 1 as '___return___',@total as 'total',@other as 'other';",
+          [4]
+        ]], 'the command should follow the declarations, and a new line should end it before the SELECT of the output parameters')
+        assert.deepStrictEqual(result.output, { total: 5, other: null }, 'the output parameters should be reported')
+      })
+    }
 
     for (const method of ['query', 'batch']) {
       it(`should return the output parameters of ${method}() by name in array row mode`, async () => {
