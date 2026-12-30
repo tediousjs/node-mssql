@@ -1,6 +1,6 @@
 'use strict'
 
-/* globals describe, it, before, after, afterEach */
+/* globals describe, it, before, after, beforeEach, afterEach */
 
 const sql = require('../../')
 const assert = require('node:assert')
@@ -8926,6 +8926,95 @@ describe('tedious batch() Date parameters match query()', () => {
 
     const local = await batchText(false, [['noon', sql.DateTime2(0), noon]])
     assert.ok(local.includes("@noon = N'2026-01-01 12:00:00'"), `the batch should use local fields, got: ${local}`)
+  })
+})
+
+describe('a tedious connection to a server that breaks the protocol', () => {
+  const net = require('node:net')
+
+  const PRELOGIN = 0x12
+  const LOGIN7 = 0x10
+  const ENCRYPT_OFF = 0
+  const ENCRYPT_NOT_SUP = 2
+
+  const ucs2 = text => Buffer.from(text, 'ucs2')
+  const packet = data => {
+    const header = Buffer.from([4, 1, 0, 0, 0, 0, 0, 0])
+    header.writeUInt16BE(header.length + data.length, 2)
+    return Buffer.concat([header, data])
+  }
+  // a token whose data follows its length
+  const token = (type, ...data) => {
+    const body = Buffer.concat(data)
+    const header = Buffer.from([type, 0, 0])
+    header.writeUInt16LE(body.length, 1)
+    return Buffer.concat([header, body])
+  }
+  const loginAck = token(0xAD, Buffer.from([0, 0x74, 0, 0, 4, 4]), ucs2('mock'), Buffer.from([0, 0, 0, 0]))
+  const done = Buffer.concat([Buffer.from([0xFD]), Buffer.alloc(12)])
+
+  let server, sockets, received, pool
+
+  // starts a server that answers a login with `login`, the query 'select @@test' with `response`
+  // and anything else with an empty result, and makes a pool that connects to it
+  const createPool = async ({ encryption = ENCRYPT_NOT_SUP, login = [], response = [], encrypt = false } = {}) => {
+    server = net.createServer(socket => {
+      sockets.push(socket)
+      socket.on('error', () => {})
+      let buffer = Buffer.alloc(0)
+      socket.on('data', data => {
+        buffer = Buffer.concat([buffer, data])
+        while (buffer.length >= 8 && buffer.length >= buffer.readUInt16BE(2)) {
+          const message = buffer.subarray(0, buffer.readUInt16BE(2))
+          buffer = buffer.subarray(message.length)
+          received.push(message[0])
+          if (message[0] === PRELOGIN) {
+            socket.write(packet(Buffer.from([1, 0, 6, 0, 1, 0xFF, encryption])))
+          } else if (message[0] === LOGIN7) {
+            socket.write(packet(Buffer.concat([...login, loginAck, done])))
+          } else {
+            socket.write(packet(Buffer.concat([...(message.includes(ucs2('select @@test')) ? response : []), done])))
+          }
+        }
+      })
+    })
+    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+    pool = new ConnectionPool({
+      server: '127.0.0.1',
+      port: server.address().port,
+      user: 'sa',
+      password: 'secret',
+      options: { encrypt }
+    })
+    return pool
+  }
+
+  beforeEach(() => {
+    sockets = []
+    received = []
+  })
+
+  afterEach(async () => {
+    await pool.close()
+    for (const socket of sockets) socket.destroy()
+    await new Promise(resolve => server.close(resolve))
+  })
+
+  for (const [name, encryption] of Object.entries({ ENCRYPT_OFF, ENCRYPT_NOT_SUP })) {
+    it(`should not send the login when encryption is on and the server answers ${name}`, async () => {
+      await createPool({ encryption, encrypt: true })
+
+      await assert.rejects(pool.connect(), { name: 'ConnectionError', code: 'EENCRYPT' })
+      assert.ok(received.includes(PRELOGIN), 'the server should be asked for encryption')
+      assert.ok(!received.includes(LOGIN7), 'the login should not be sent')
+    })
+  }
+
+  it('should connect without encryption when encryption is off', async () => {
+    await createPool()
+
+    await pool.connect()
+    assert.ok(received.includes(LOGIN7), 'the login should be sent')
   })
 })
 
