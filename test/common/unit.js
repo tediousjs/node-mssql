@@ -8931,15 +8931,28 @@ describe('tedious batch() Date parameters match query()', () => {
 
 describe('a tedious connection to a server that breaks the protocol', () => {
   const net = require('node:net')
+  const { inspect } = require('node:util')
+  const vm = require('node:vm')
+
+  const isTedious19 = () => {
+    try {
+      return require('tedious/package.json').version.startsWith('19.')
+    } catch {
+      // every 19.x lets its package.json be read, so this is a later version
+      return false
+    }
+  }
 
   const PRELOGIN = 0x12
   const LOGIN7 = 0x10
+  const ATTENTION = 0x06
   const ENCRYPT_OFF = 0
   const ENCRYPT_NOT_SUP = 2
 
   const ucs2 = text => Buffer.from(text, 'ucs2')
-  const packet = data => {
-    const header = Buffer.from([4, 1, 0, 0, 0, 0, 0, 0])
+  // a status of 1 ends the message, and a status of 0 promises more of it
+  const packet = (data, status = 1) => {
+    const header = Buffer.from([4, status, 0, 0, 0, 0, 0, 0])
     header.writeUInt16BE(header.length + data.length, 2)
     return Buffer.concat([header, data])
   }
@@ -8952,12 +8965,16 @@ describe('a tedious connection to a server that breaks the protocol', () => {
   }
   const loginAck = token(0xAD, Buffer.from([0, 0x74, 0, 0, 4, 4]), ucs2('mock'), Buffer.from([0, 0, 0, 0]))
   const done = Buffer.concat([Buffer.from([0xFD]), Buffer.alloc(12)])
+  const info = token(0xAB, Buffer.from([0, 0, 0, 0, 1, 0, 4, 0]), ucs2('wait'), Buffer.alloc(6))
+  const packetSize = size => token(0xE3, Buffer.from([4, size.length]), ucs2(size), Buffer.from([4]), ucs2('4096'))
 
   let server, sockets, received, pool
 
   // starts a server that answers a login with `login`, the query 'select @@test' with `response`
-  // and anything else with an empty result, and makes a pool that connects to it
-  const createPool = async ({ encryption = ENCRYPT_NOT_SUP, login = [], response = [], encrypt = false } = {}) => {
+  // and anything else with an empty result, and makes a pool that connects to it. The query
+  // 'select @@wait' gets no answer until it is cancelled, which is answered with `cancelled`. When
+  // `finished` is false, the server never sends the end of `response`
+  const createPool = async ({ encryption = ENCRYPT_NOT_SUP, login = [], response = [], finished = true, cancelled = [], encrypt = false } = {}) => {
     server = net.createServer(socket => {
       sockets.push(socket)
       socket.on('error', () => {})
@@ -8972,8 +8989,14 @@ describe('a tedious connection to a server that breaks the protocol', () => {
             socket.write(packet(Buffer.from([1, 0, 6, 0, 1, 0xFF, encryption])))
           } else if (message[0] === LOGIN7) {
             socket.write(packet(Buffer.concat([...login, loginAck, done])))
+          } else if (message[0] === ATTENTION) {
+            socket.write(Buffer.concat(cancelled.map(data => packet(data))))
+          } else if (message.includes(ucs2('select @@wait'))) {
+            server.emit('waiting')
+          } else if (message.includes(ucs2('select @@test'))) {
+            socket.write(finished ? packet(Buffer.concat([...response, done])) : packet(Buffer.concat(response), 0))
           } else {
-            socket.write(packet(Buffer.concat([...(message.includes(ucs2('select @@test')) ? response : []), done])))
+            socket.write(packet(done))
           }
         }
       })
@@ -9016,6 +9039,144 @@ describe('a tedious connection to a server that breaks the protocol', () => {
     await pool.connect()
     assert.ok(received.includes(LOGIN7), 'the login should be sent')
   })
+
+  for (const size of ['8', '0', '-1', '511', '32768']) {
+    it(`should fail to connect when the server sets a packet size of ${size}`, async () => {
+      await createPool({ login: [packetSize(size)] })
+
+      await assert.rejects(pool.connect(), { name: 'ConnectionError', message: /invalid packet size/ })
+    })
+  }
+
+  for (const size of ['512', '32767']) {
+    it(`should use a packet size of ${size}`, async () => {
+      await createPool({ login: [packetSize(size)] })
+
+      await pool.connect()
+      const connection = await pool.acquire()
+      const used = connection.messageIo.packetSize()
+      pool.release(connection)
+      assert.strictEqual(used, Number(size), 'the connection should use the packet size of the server')
+    })
+  }
+
+  it('should fail a request when its response sets an invalid packet size, and go on with a new connection', async () => {
+    await createPool({ response: [packetSize('8')] })
+
+    await pool.connect()
+    await assert.rejects(pool.request().query('select @@test'), { name: 'RequestError', message: /invalid packet size/ })
+    await pool.request().query('select 1')
+  })
+
+  it('should fail a paused request when the rest of its response has a wrong token, and go on with a new connection', async () => {
+    await createPool({ response: [info, loginAck] })
+
+    await pool.connect()
+    const request = pool.request()
+    request.stream = true
+    request.on('info', () => {
+      request.pause()
+      setImmediate(() => request.resume())
+    })
+    const failed = new Promise(resolve => request.once('error', resolve))
+    request.query('select @@test')
+    const err = await failed
+    assert.strictEqual(err.name, 'RequestError', 'the request should fail with a RequestError')
+    assert.match(err.message, /Unexpected token `LOGINACK`/)
+    await pool.request().query('select 1')
+  })
+
+  // gives the error of a streaming request that calls `onInfo` for each message from the server
+  const streamError = onInfo => new Promise((resolve, reject) => {
+    const request = pool.request()
+    request.stream = true
+    request.on('info', () => onInfo(request))
+    request.once('error', resolve)
+    request.once('done', () => reject(new Error('the request should not complete')))
+    request.query('select @@test')
+  })
+  const pauseAndResume = request => {
+    request.pause()
+    setImmediate(() => request.resume())
+  }
+
+  for (const [name, rest, finished, message] of [
+    ['has a wrong token and never ends', loginAck, false, /Unexpected token `LOGINACK`/],
+    ['sets an invalid packet size', packetSize('8'), true, /invalid packet size/],
+    ['sets an invalid packet size and never ends', packetSize('8'), false, /invalid packet size/]
+  ]) {
+    it(`should fail a paused request when the rest of its response ${name}, and go on with a new connection`, async () => {
+      await createPool({ response: [info, rest], finished })
+
+      await pool.connect()
+      const err = await streamError(pauseAndResume)
+      assert.strictEqual(err.name, 'RequestError', 'the request should fail with a RequestError')
+      assert.match(err.message, message)
+      await pool.request().query('select 1')
+    })
+  }
+
+  // only the checks for tedious 19 make an error of these. tedious 20 uses them as they are
+  const itWithTedious19 = isTedious19() ? it : it.skip
+  const noPrototype = Object.assign(Object.create(null), { secret: 'hidden' })
+  const notInspectable = Object.assign(() => {}, { [inspect.custom] () { throw new Error('should not be inspected') } })
+  for (const [value, message, name = inspect(value)] of [
+    [undefined, 'A listener threw undefined instead of an error'],
+    [null, 'A listener threw null instead of an error'],
+    ['', "A listener threw '' instead of an error"],
+    [Symbol('test'), 'A listener threw Symbol(test) instead of an error'],
+    [42, 'A listener threw 42 instead of an error'],
+    [noPrototype, 'A listener threw a value of type object instead of an error', 'an object without a prototype'],
+    [notInspectable, 'A listener threw a value of type function instead of an error', 'a function'],
+    ['text', 'text']
+  ]) {
+    for (const paused of [false, true]) {
+      itWithTedious19(`should fail a request when a listener throws ${name}${paused ? ' after a pause' : ''}, and go on with a new connection`, async () => {
+        await createPool({ response: [info, info] })
+
+        await pool.connect()
+        let count = 0
+        const err = await streamError(request => {
+          if (paused && ++count === 1) return pauseAndResume(request)
+          throw value
+        })
+        assert.strictEqual(err.name, 'RequestError', 'the request should fail with a RequestError')
+        assert.strictEqual(err.message, message)
+        assert.ok('cause' in err.originalError, 'the error should have a cause')
+        assert.strictEqual(err.originalError.cause, value, 'the cause should be the value that was thrown')
+        await pool.request().query('select 1')
+      })
+    }
+  }
+
+  it('should keep the message when a listener throws an error of another realm', async () => {
+    await createPool({ response: [info, info] })
+
+    await pool.connect()
+    const thrown = vm.runInNewContext("new TypeError('boom')")
+    const err = await streamError(() => { throw thrown })
+    assert.strictEqual(err.name, 'RequestError', 'the request should fail with a RequestError')
+    assert.strictEqual(err.message, 'TypeError: boom')
+  })
+
+  const attentionAck = Buffer.concat([Buffer.from([0xFD, 0x20]), Buffer.alloc(11)])
+  for (const [name, cancelled, error] of [
+    ['is answered as it should be', [done, attentionAck], { code: 'ECANCEL' }],
+    ['gets an invalid packet size and an answer to the cancel', [Buffer.concat([packetSize('8'), done]), attentionAck], { message: /invalid packet size/ }]
+  ]) {
+    it(`should fail a cancelled request that ${name}, and go on`, async () => {
+      await createPool({ cancelled })
+
+      await pool.connect()
+      const request = pool.request()
+      const waiting = new Promise(resolve => server.once('waiting', resolve))
+      const query = request.query('select @@wait')
+      await waiting
+      request.cancel()
+      await assert.rejects(query, { name: 'RequestError', ...error })
+      await pool.request().query('select 1')
+    })
+  }
 })
 
 describe('useTimeZone() test helper', () => {
