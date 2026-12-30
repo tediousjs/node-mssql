@@ -8967,6 +8967,11 @@ describe('a tedious connection to a server that breaks the protocol', () => {
   const done = Buffer.concat([Buffer.from([0xFD]), Buffer.alloc(12)])
   const info = token(0xAB, Buffer.from([0, 0, 0, 0, 1, 0, 4, 0]), ucs2('wait'), Buffer.alloc(6))
   const packetSize = size => token(0xE3, Buffer.from([4, size.length]), ucs2(size), Buffer.from([4]), ucs2('4096'))
+  // one sql_variant column named v, and a row with `value` in it
+  const variantRow = value => Buffer.concat([
+    Buffer.from([0x81, 1, 0, 0, 0, 0, 0, 0, 0, 0x62, 0x49, 0x1F, 0, 0, 1]), ucs2('v'),
+    Buffer.from([0xD1, ...value])
+  ])
 
   let server, sockets, received, pool
 
@@ -9068,6 +9073,50 @@ describe('a tedious connection to a server that breaks the protocol', () => {
     await pool.request().query('select 1')
   })
 
+  it('should fail a request when a sql_variant value has more properties than data, and go on with a new connection', async () => {
+    // a length of 1, a base type of binary and 8 bytes of properties
+    await createPool({ response: [variantRow([1, 0, 0, 0, 0xAD, 8, 0, 0])] })
+
+    await pool.connect()
+    await assert.rejects(pool.request().query('select @@test'), { name: 'RequestError', message: /invalid sql_variant value/i })
+    await pool.request().query('select 1')
+  })
+
+  for (const [name, bytes, finished] of [
+    ['is too short to have properties and never ends', [1, 0, 0, 0, 0xAD], false],
+    ['is longer than a value can be and never ends', [0x51, 0x1F, 0, 0, 0xAD, 2, 8, 0], false],
+    ['has the longest length there is and never ends', [0xFF, 0xFF, 0xFF, 0xFF, 0xAD, 2, 8, 0], false],
+    ['has an unknown base type and never ends', [6, 0, 0, 0, 0], false],
+    ['has no properties where its type needs them and never ends', [2, 0, 0, 0, 0xA7, 0], false],
+    ['has properties where its type has none', [6, 0, 0, 0, 0x38, 2, 1, 2, 7, 0], true],
+    // an int whose length leaves no room for its 4 bytes
+    ['ends after its length does', [2, 0, 0, 0, 0x38, 0, 7, 0, 0, 0], true],
+    ['ends before its length does', [7, 0, 0, 0, 0x38, 0, 7, 0, 0, 0], true]
+  ]) {
+    it(`should fail a request when a sql_variant value ${name}, and go on with a new connection`, async () => {
+      await createPool({ response: [variantRow(bytes)], finished })
+
+      await pool.connect()
+      await assert.rejects(pool.request().query('select @@test'), { name: 'RequestError', message: /invalid sql_variant value/i })
+      await pool.request().query('select 1')
+    })
+  }
+
+  for (const [name, bytes, value] of [
+    ['an int', [6, 0, 0, 0, 0x38, 0, 7, 0, 0, 0], 7],
+    ['an empty binary', [4, 0, 0, 0, 0xAD, 2, 8, 0], Buffer.alloc(0)],
+    ['a value of the longest length', [0x50, 0x1F, 0, 0, 0xAD, 2, 0x4C, 0x1F, ...Buffer.alloc(8012, 1)], Buffer.alloc(8012, 1)],
+    ['NULL', [0, 0, 0, 0], null]
+  ]) {
+    it(`should read ${name} from a sql_variant column`, async () => {
+      await createPool({ response: [variantRow(bytes)] })
+
+      await pool.connect()
+      const { recordset } = await pool.request().query('select @@test')
+      assert.deepStrictEqual([...recordset], [{ v: value }], 'the value should be read as it was sent')
+    })
+  }
+
   it('should fail a paused request when the rest of its response has a wrong token, and go on with a new connection', async () => {
     await createPool({ response: [info, loginAck] })
 
@@ -9160,9 +9209,12 @@ describe('a tedious connection to a server that breaks the protocol', () => {
   })
 
   const attentionAck = Buffer.concat([Buffer.from([0xFD, 0x20]), Buffer.alloc(11)])
+  const malformed = Buffer.concat([variantRow([1, 0, 0, 0, 0xAD, 8, 0, 0]), done])
   for (const [name, cancelled, error] of [
     ['is answered as it should be', [done, attentionAck], { code: 'ECANCEL' }],
-    ['gets an invalid packet size and an answer to the cancel', [Buffer.concat([packetSize('8'), done]), attentionAck], { message: /invalid packet size/ }]
+    ['gets a malformed response and an answer to the cancel', [malformed, attentionAck], { message: /invalid sql_variant value/i }],
+    ['gets an invalid packet size and an answer to the cancel', [Buffer.concat([packetSize('8'), done]), attentionAck], { message: /invalid packet size/ }],
+    ['gets a malformed response and a malformed answer to the cancel', [malformed, Buffer.concat([packetSize('8'), attentionAck])], { message: /invalid sql_variant value/i }]
   ]) {
     it(`should fail a cancelled request that ${name}, and go on`, async () => {
       await createPool({ cancelled })
