@@ -1215,6 +1215,15 @@ Execute the SQL command. Unlike [query](#query-command-callback), it doesn't use
 
 NOTE: Table-Valued Parameter (TVP) is not supported in batch.
 
+SQL Server Management Studio and `sqlcmd` interpret [`GO`](https://learn.microsoft.com/en-us/sql/t-sql/language-elements/sql-server-utilities-statements-go) as a batch separator. Both `batch()` and `query()` send it to SQL Server as part of the command, which causes a syntax error. When porting a script, send each batch separately and wait for it to finish before starting the next one.
+
+```javascript
+await pool.request().batch('SELECT 1 AS firstValue')
+await pool.request().batch('SELECT 2 AS secondValue')
+```
+
+Separate requests on a pool can use different connections. For a script that relies on session state between batches, use a tool such as `sqlcmd` that understands the script's batch boundaries and keeps the session open.
+
 __Arguments__
 
 - **batch** - T-SQL command to be executed.
