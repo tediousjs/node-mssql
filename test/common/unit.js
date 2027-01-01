@@ -8943,6 +8943,8 @@ describe('a tedious connection to a server that breaks the protocol', () => {
     }
   }
 
+  const itWithTedious19 = isTedious19() ? it : it.skip
+
   const PRELOGIN = 0x12
   const LOGIN7 = 0x10
   const ATTENTION = 0x06
@@ -9178,9 +9180,10 @@ describe('a tedious connection to a server that breaks the protocol', () => {
   }
 
   // only the checks for tedious 19 make an error of these. tedious 20 uses them as they are
-  const itWithTedious19 = isTedious19() ? it : it.skip
   const noPrototype = Object.assign(Object.create(null), { secret: 'hidden' })
   const notInspectable = Object.assign(() => {}, { [inspect.custom] () { throw new Error('should not be inspected') } })
+  const { proxy: revoked, revoke } = Proxy.revocable({}, {})
+  revoke()
   for (const [value, message, name = inspect(value)] of [
     [undefined, 'A listener threw undefined instead of an error'],
     [null, 'A listener threw null instead of an error'],
@@ -9189,6 +9192,7 @@ describe('a tedious connection to a server that breaks the protocol', () => {
     [42, 'A listener threw 42 instead of an error'],
     [noPrototype, 'A listener threw a value of type object instead of an error', 'an object without a prototype'],
     [notInspectable, 'A listener threw a value of type function instead of an error', 'a function'],
+    [revoked, 'A listener threw a value of type object instead of an error', 'a revoked proxy'],
     ['text', 'text']
   ]) {
     for (const paused of [false, true]) {
@@ -9218,6 +9222,16 @@ describe('a tedious connection to a server that breaks the protocol', () => {
     const err = await streamError(() => { throw thrown })
     assert.strictEqual(err.name, 'RequestError', 'the request should fail with a RequestError')
     assert.strictEqual(err.message, 'TypeError: boom')
+  })
+
+  it('should keep an error that is not made by the Error constructor', async () => {
+    await createPool({ response: [info, info] })
+
+    await pool.connect()
+    const thrown = Object.assign(Object.create(Error.prototype), { message: 'boom' })
+    const err = await streamError(() => { throw thrown })
+    assert.strictEqual(err.name, 'RequestError', 'the request should fail with a RequestError')
+    assert.strictEqual(err.message, 'boom')
   })
 
   const attentionAck = Buffer.concat([Buffer.from([0xFD, 0x20]), Buffer.alloc(11)])
