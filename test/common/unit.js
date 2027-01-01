@@ -8933,6 +8933,7 @@ describe('a tedious connection to a server that breaks the protocol', () => {
   const net = require('node:net')
   const { inspect } = require('node:util')
   const vm = require('node:vm')
+  const tds = require('tedious')
 
   const isTedious19 = () => {
     try {
@@ -8980,8 +8981,9 @@ describe('a tedious connection to a server that breaks the protocol', () => {
   // starts a server that answers a login with `login`, the query 'select @@test' with `response`
   // and anything else with an empty result, and makes a pool that connects to it. The query
   // 'select @@wait' gets no answer until it is cancelled, which is answered with `cancelled`. When
-  // `finished` is false, the server never sends the end of `response`
-  const createPool = async ({ encryption = ENCRYPT_NOT_SUP, login = [], response = [], finished = true, cancelled = [], encrypt = false } = {}) => {
+  // `finished` is false, the server never sends the end of `response`. `split` sends that many bytes
+  // of `response` before the rest of it
+  const createPool = async ({ encryption = ENCRYPT_NOT_SUP, login = [], response = [], finished = true, split = 0, cancelled = [], encrypt = false } = {}) => {
     server = net.createServer(socket => {
       sockets.push(socket)
       socket.on('error', () => {})
@@ -9001,7 +9003,15 @@ describe('a tedious connection to a server that breaks the protocol', () => {
           } else if (message.includes(ucs2('select @@wait'))) {
             server.emit('waiting')
           } else if (message.includes(ucs2('select @@test'))) {
-            socket.write(finished ? packet(Buffer.concat([...response, done])) : packet(Buffer.concat(response), 0))
+            const data = Buffer.concat(response)
+            const rest = finished ? packet(Buffer.concat([data.subarray(split), done])) : packet(data.subarray(split), 0)
+            if (split > 0) {
+              socket.write(packet(data.subarray(0, split), 0))
+              // packets that arrive together are read as one
+              setTimeout(() => socket.write(rest), 20)
+            } else {
+              socket.write(rest)
+            }
           } else {
             socket.write(packet(done))
           }
@@ -9088,8 +9098,8 @@ describe('a tedious connection to a server that breaks the protocol', () => {
   })
 
   it('should fail a request when a sql_variant value has more properties than data, and go on with a new connection', async () => {
-    // a length of 1, a base type of binary and 8 bytes of properties
-    await createPool({ response: [variantRow([1, 0, 0, 0, 0xAD, 8, 0, 0])] })
+    // a length of 2, which is only enough for the base type of binary and the count of its 2 bytes of properties
+    await createPool({ response: [variantRow([2, 0, 0, 0, 0xAD, 2, 8, 0])] })
 
     await pool.connect()
     await assert.rejects(pool.request().query('select @@test'), { name: 'RequestError', message: /invalid sql_variant value/i })
@@ -9120,6 +9130,16 @@ describe('a tedious connection to a server that breaks the protocol', () => {
     ['an int', [6, 0, 0, 0, 0x38, 0, 7, 0, 0, 0], 7],
     ['an empty binary', [4, 0, 0, 0, 0xAD, 2, 8, 0], Buffer.alloc(0)],
     ['a value of the longest length', [0x50, 0x1F, 0, 0, 0xAD, 2, 0x4C, 0x1F, ...Buffer.alloc(8012, 1)], Buffer.alloc(8012, 1)],
+    ['a time', [6, 0, 0, 0, 0x29, 1, 0, 1, 0, 0], new Date('1970-01-01T00:00:01Z')],
+    ['a datetime2', [9, 0, 0, 0, 0x2A, 1, 0, 1, 0, 0, 1, 0, 0], new Date('0001-01-02T00:00:01Z')],
+    ['a datetimeoffset', [11, 0, 0, 0, 0x2B, 1, 0, 1, 0, 0, 1, 0, 0, 0, 0], new Date('0001-01-02T00:00:01Z')],
+    ['a decimal', [9, 0, 0, 0, 0x6A, 2, 5, 2, 1, 7, 0, 0, 0], 0.07],
+    ['a numeric', [9, 0, 0, 0, 0x6C, 2, 5, 2, 1, 7, 0, 0, 0], 0.07],
+    ['a varbinary', [6, 0, 0, 0, 0xA5, 2, 8, 0, 1, 2], Buffer.from([1, 2])],
+    ['a char', [11, 0, 0, 0, 0xAF, 7, 9, 4, 0xD0, 0, 0x34, 8, 0, 65, 66], 'AB'],
+    ['a varchar', [11, 0, 0, 0, 0xA7, 7, 9, 4, 0xD0, 0, 0x34, 8, 0, 65, 66], 'AB'],
+    ['an nchar', [11, 0, 0, 0, 0xEF, 7, 9, 4, 0xD0, 0, 0x34, 8, 0, 65, 0], 'A'],
+    ['an nvarchar', [11, 0, 0, 0, 0xE7, 7, 9, 4, 0xD0, 0, 0x34, 8, 0, 65, 0], 'A'],
     ['NULL', [0, 0, 0, 0], null]
   ]) {
     it(`should read ${name} from a sql_variant column`, async () => {
@@ -9130,6 +9150,41 @@ describe('a tedious connection to a server that breaks the protocol', () => {
       assert.deepStrictEqual([...recordset], [{ v: value }], 'the value should be read as it was sent')
     })
   }
+
+  for (const arrived of [1, 2, 3, 4, 5]) {
+    it(`should read a sql_variant value when only ${arrived} of its first 6 bytes have arrived`, async () => {
+      const value = [6, 0, 0, 0, 0x38, 0, 7, 0, 0, 0]
+      const response = variantRow(value)
+      await createPool({ response: [response], split: response.length - value.length + arrived })
+
+      await pool.connect()
+      const { recordset } = await pool.request().query('select @@test')
+      assert.deepStrictEqual([...recordset], [{ v: 7 }], 'the value should be read as it was sent')
+    })
+  }
+
+  itWithTedious19('should not change how a connection that an app makes with tedious itself reads a sql_variant value', async () => {
+    // an int whose length leaves no room for its 4 bytes, which tedious 19 reads as if it did
+    await createPool({ response: [variantRow([2, 0, 0, 0, 0x38, 0, 7, 0, 0, 0])] })
+    const connection = new tds.Connection({
+      server: '127.0.0.1',
+      authentication: { type: 'default', options: { userName: 'sa', password: 'secret' } },
+      options: { port: server.address().port, encrypt: false }
+    })
+
+    try {
+      await new Promise((resolve, reject) => connection.connect(err => err ? reject(err) : resolve()))
+      const values = []
+      await new Promise((resolve, reject) => {
+        const request = new tds.Request('select @@test', err => err ? reject(err) : resolve())
+        request.on('row', columns => values.push(columns[0].value))
+        connection.execSqlBatch(request)
+      })
+      assert.deepStrictEqual(values, [7], 'the value should be read as tedious reads it')
+    } finally {
+      connection.close()
+    }
+  })
 
   it('should fail a paused request when the rest of its response has a wrong token, and go on with a new connection', async () => {
     await createPool({ response: [info, loginAck] })
@@ -9238,6 +9293,7 @@ describe('a tedious connection to a server that breaks the protocol', () => {
   const malformed = Buffer.concat([variantRow([1, 0, 0, 0, 0xAD, 8, 0, 0]), done])
   for (const [name, cancelled, error] of [
     ['is answered as it should be', [done, attentionAck], { code: 'ECANCEL' }],
+    ['gets a malformed answer to the cancel', [done, Buffer.concat([packetSize('8'), attentionAck])], { message: /invalid packet size/ }],
     ['gets a malformed response and an answer to the cancel', [malformed, attentionAck], { message: /invalid sql_variant value/i }],
     ['gets an invalid packet size and an answer to the cancel', [Buffer.concat([packetSize('8'), done]), attentionAck], { message: /invalid packet size/ }],
     ['gets a malformed response and a malformed answer to the cancel', [malformed, Buffer.concat([packetSize('8'), attentionAck])], { message: /invalid sql_variant value/i }]
