@@ -1989,7 +1989,7 @@ More information about JSON support can be found in [official documentation](htt
 
 ## Handling Duplicate Column Names
 
-If your queries contain output columns with identical names, the default behaviour of `mssql` will only return column metadata for the last column with that name. You will also not always be able to re-assemble the order of output columns requested.
+When output columns have identical names, the default row object groups their **values** into an array in query order. The **metadata** in `result.recordset.columns` describes only the last column with each name. For example, `SELECT 1 AS id, 2 AS id` returns a row with `id: [1, 2]` and a single metadata entry for `id`. You can't always rebuild the original order of the output columns from the default row object, because it doesn't record where a repeated column sat among the others.
 
 Default behaviour:
 ```javascript
@@ -2072,6 +2072,16 @@ Results in:
     ]
   ]
 }
+```
+
+For distinct keys, give the columns unique aliases in SQL. If you need the last value for each name, you can map the first recordset of the `arrayRowMode` result above back to objects. Later entries with the same key replace earlier ones.
+
+```javascript
+const columns = result.columns[0]
+const objects = result.recordset.map(row =>
+  Object.fromEntries(row.map((value, i) => [columns[i].name, value]))
+)
+// [{ name: 'jkl', other_name: 'qwerty' }]
 ```
 
 __Streaming Duplicate Column Names__
