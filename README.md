@@ -736,7 +736,7 @@ require('mssql').connect({...config, beforeConnect: conn => {
 ```
 - **options.instanceName** - The instance name to connect to. The SQL Server Browser service must be running on the database server, and UDP port 1434 on the database server must be reachable.
 - **options.useUTC** - A boolean determining whether or not use UTC time for values without time zone offset (default: `true`).
-- **options.encrypt** - A boolean determining whether or not the connection will be encrypted, or `'strict'` to use TDS 8.0 strict encryption (default: `true`). In a connection string, `Encrypt=strict` sets `'strict'`.
+- **options.encrypt** - A boolean determining whether or not the connection will be encrypted, or `'strict'` to use TDS 8.0 strict encryption (default: `true`). When it is `true`, the connection fails with the code `EENCRYPT` if the server does not agree to encrypt it. In a connection string, `Encrypt=strict` sets `'strict'`.
 - **options.tdsVersion** - The version of TDS to use (default: `7_4`, available: `7_1`, `7_2`, `7_3_A`, `7_3_B`, `7_4`).
 - **options.appName** - Application name used for SQL server logging.
 - **options.abortTransactionOnError** - A boolean determining whether to rollback a transaction automatically if any error is encountered during the given transaction's execution. This sets the value for `XACT_ABORT` during the initial SQL phase of a connection.
@@ -841,9 +841,10 @@ __Errors__
 - EDRIVER (`ConnectionError`) - Driver version not supported (msnodesqlv8 older than 2.4.8).
 - EINSTLOOKUP (`ConnectionError`) - Instance lookup failed.
 - ESOCKET (`ConnectionError`) - Socket error.
+- EENCRYPT (`ConnectionError`) - The server and the `encrypt` option do not agree on encryption.
 - ECLOSING (`ConnectionError`) - Cannot connect a pool while it is closing.
 
-With the `msnodesqlv8` driver, ELOGIN, ETIMEOUT, EINSTLOOKUP and ESOCKET are not used. When the driver fails to connect, the `code` of the `ConnectionError` is the ODBC native error number, for example `18456` when the login fails, and its message is the message of the last ODBC error.
+With the `msnodesqlv8` driver, ELOGIN, ETIMEOUT, EINSTLOOKUP, ESOCKET and EENCRYPT are not used. When the driver fails to connect, the `code` of the `ConnectionError` is the ODBC native error number, for example `18456` when the login fails, and its message is the message of the last ODBC error.
 
 ---------------------------------------
 
@@ -2391,6 +2392,7 @@ Name | Code | Message
 `ConnectionError` | ENOTOPEN | Connection not yet open.
 `ConnectionError` | EINSTLOOKUP | Instance lookup failed.
 `ConnectionError` | ESOCKET | Socket error.
+`ConnectionError` | EENCRYPT | The server and the `encrypt` option do not agree on encryption.
 `ConnectionError` | ECONNCLOSED | Connection is closed.
 `ConnectionError` | ECLOSING | Cannot connect a pool while it is closing.
 `ConnectionError` | ECONNECTING | Cannot close a pool while it is connecting.
