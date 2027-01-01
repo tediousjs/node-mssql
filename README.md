@@ -1215,14 +1215,15 @@ Execute the SQL command. Unlike [query](#query-command-callback), it doesn't use
 
 NOTE: Table-Valued Parameter (TVP) is not supported in batch.
 
-SQL Server Management Studio and `sqlcmd` interpret [`GO`](https://learn.microsoft.com/en-us/sql/t-sql/language-elements/sql-server-utilities-statements-go) as a batch separator. Both `batch()` and `query()` send it to SQL Server as part of the command, which causes a syntax error. When porting a script, send each batch separately and wait for it to finish before starting the next one.
+SQL Server Management Studio and `sqlcmd` interpret [`GO`](https://learn.microsoft.com/en-us/sql/t-sql/language-elements/sql-server-utilities-statements-go) as a batch separator. Both `batch()` and `query()` send it to SQL Server as part of the command. This usually causes a syntax error, but SQL Server can also read `GO` as an alias or as a procedure parameter, and then the command runs with a different meaning. When porting a script, send each batch separately and wait for it to finish before starting the next one.
 
 ```javascript
-await pool.request().batch('SELECT 1 AS firstValue')
-await pool.request().batch('SELECT 2 AS secondValue')
+await pool.request().batch('DROP PROCEDURE IF EXISTS dbo.my_procedure')
+// CREATE PROCEDURE must be the first statement in its batch
+await pool.request().batch('CREATE PROCEDURE dbo.my_procedure AS SELECT 1 AS value')
 ```
 
-Separate requests on a pool can use different connections. For a script that relies on session state between batches, use a tool such as `sqlcmd` that understands the script's batch boundaries and keeps the session open.
+Separate requests on a pool can use different connections. If a script relies on session state between batches, such as a local temporary table, create its requests from a [Transaction](#transaction), which runs them all on one connection. If the script has statements that can't run inside a transaction, use a tool such as `sqlcmd` that understands the script's batch boundaries and keeps the session open.
 
 __Arguments__
 
