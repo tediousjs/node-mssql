@@ -94,6 +94,9 @@ jobs:
       - name: Install tedious 20
         if: ${{ matrix.node == '22.x' || matrix.node == '24.x' }}
         run: npm install --no-save tedious@^20.6.0
+      - name: Run unit tests with tedious 20
+        if: ${{ matrix.node == '22.x' || matrix.node == '24.x' }}
+        run: npm run test-unit
       - name: Run tedious 20 tests
         if: ${{ matrix.node == '22.x' || matrix.node == '24.x' }}
         run: npm run test-tedious
@@ -154,6 +157,9 @@ jobs:
       - name: Install tedious 20
         if: ${{ matrix.node == '22.x' || matrix.node == '24.x' }}
         run: npm install --no-save tedious@^20.6.0
+      - name: Run unit tests with tedious 20
+        if: ${{ matrix.node == '22.x' || matrix.node == '24.x' }}
+        run: npm run test-unit
       - name: Run tedious 20 tests
         if: ${{ matrix.node == '22.x' || matrix.node == '24.x' }}
         run: npm run test-tedious
