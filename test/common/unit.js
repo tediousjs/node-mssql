@@ -9020,12 +9020,13 @@ describe('a tedious connection to a server that breaks the protocol', () => {
   beforeEach(() => {
     sockets = []
     received = []
+    server = pool = undefined
   })
 
   afterEach(async () => {
-    await pool.close()
+    await pool?.close()
     for (const socket of sockets) socket.destroy()
-    await new Promise(resolve => server.close(resolve))
+    if (server) await new Promise(resolve => server.close(resolve))
   })
 
   for (const [name, encryption] of Object.entries({ ENCRYPT_OFF, ENCRYPT_NOT_SUP })) {
@@ -9037,6 +9038,17 @@ describe('a tedious connection to a server that breaks the protocol', () => {
       assert.ok(!received.includes(LOGIN7), 'the login should not be sent')
     })
   }
+
+  it('should send the login when encryption is strict, as there is nothing to negotiate', () => {
+    const guardConnection = require('../../lib/tedious/guard-connection')
+    const connection = {
+      config: { options: { encrypt: 'strict' } },
+      messageIo: { tlsNegotiationComplete: false },
+      sendLogin7Packet: () => 'sent'
+    }
+    guardConnection(connection)
+    assert.strictEqual(connection.sendLogin7Packet(), 'sent', 'the login should be sent')
+  })
 
   it('should connect without encryption when encryption is off', async () => {
     await createPool()
