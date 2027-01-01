@@ -138,6 +138,9 @@ describe('msnodesqlv8', function () {
     it('query with pipe and a failing destination', done => TESTS['query with pipe and a failing destination'](done))
     it('query with pipe into a destination that is already destroyed', done => TESTS['query with pipe into a destination that is already destroyed'](done))
     it('query with duplicate output column names', done => TESTS['query with duplicate output column names'](done))
+    for (const method of ['query', 'batch', 'execute']) {
+      it(`duplicate output column names with NULL values (${method})`, done => TESTS['duplicate output column names with NULL values'](method, done))
+    }
     it('batch', done => TESTS.batch(done))
     it('batch (stream)', done => TESTS.batch(done, true))
     it('batch with output parameters and sql error', done => TESTS['batch with output parameters and sql error'](done))
