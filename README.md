@@ -1989,7 +1989,7 @@ More information about JSON support can be found in [official documentation](htt
 
 ## Handling Duplicate Column Names
 
-When output columns have identical names, the default row object groups their **values** into an array in query order. The **metadata** in `result.recordset.columns` describes only the last column with each name. For example, `SELECT 1 AS id, 2 AS id` returns a row with `id: [1, 2]` and a single metadata entry for `id`.
+When output columns have identical names, the default row object groups their **values** into an array in query order. The **metadata** in `result.recordset.columns` describes only the last column with each name. For example, `SELECT 1 AS id, 2 AS id` returns a row with `id: [1, 2]` and a single metadata entry for `id`. You can't always rebuild the original order of the output columns from the default row object, because it doesn't record where a repeated column sat among the others.
 
 Default behaviour:
 ```javascript
