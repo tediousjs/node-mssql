@@ -4302,6 +4302,21 @@ describe('msnodesqlv8 query events', () => {
     })
   })
 
+  describe('duplicate column names', () => {
+    for (const values of [[null, 2], [1, null], [null, null], [null, 2, null]]) {
+      it(`should keep every value of ${JSON.stringify(values)} under the name they share`, async () => {
+        const { request } = setup(notify => {
+          notify.emit('meta', values.map(() => ({ name: 'id', sqlType: 'int', size: 4, nullable: true })))
+          notify.emit('row', 0)
+          values.forEach((value, index) => notify.emit('column', index, value, false))
+          notify.emit('done')
+        })
+        const { recordset } = await request.query('select the ids')
+        assert.deepStrictEqual(recordset[0], { id: values }, 'the values should be an array in query order')
+      })
+    }
+  })
+
   describe('numbers', () => {
     afterEach(() => sql.valueHandler.clear())
 

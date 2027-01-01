@@ -1160,6 +1160,21 @@ module.exports = (sql, driver) => {
       }).catch(done)
     },
 
+    'duplicate output column names with NULL values' (method, done) {
+      const run = async (first, second) => {
+        const req = new TestRequest()
+        req.input('in', sql.Int, first)
+        req.input('in2', sql.Int, second)
+        const command = method === 'execute' ? '__testDuplicateNames' : 'select @in as in_value, @in2 as in_value'
+        const { recordset } = await req[method](command)
+        assert.deepStrictEqual(recordset[0], { in_value: [first, second] }, `${first} and ${second} should both be kept, in query order`)
+      }
+      run(null, 2)
+        .then(() => run(1, null))
+        .then(() => run(null, null))
+        .then(() => done(), done)
+    },
+
     'batch' (done, stream) {
       const req = new TestRequest()
       req.batch('select 1 as num;select \'asdf\' as text').then(result => {
